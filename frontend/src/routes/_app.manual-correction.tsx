@@ -157,6 +157,7 @@ function ManualCorrection() {
   const [paperCode, setPaperCode] = useState('')
   const [markingMode, setMarkingMode] = useState('')
   const [busy, setBusy] = useState(false)
+  const [busySeconds, setBusySeconds] = useState(0)
   const [notice, setNotice] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null)
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
@@ -194,6 +195,21 @@ function ManualCorrection() {
   useEffect(() => {
     stateRef.current = progress?.state ?? null
   }, [progress])
+
+  // The intake request does the scheme transcription before it answers, so it
+  // can run for minutes.  A frozen label with no clock is indistinguishable from
+  // a dead page; the counter is the page's own evidence that it is still waiting.
+  useEffect(() => {
+    if (!busy) {
+      setBusySeconds(0)
+      return
+    }
+    const startedAt = Date.now()
+    const id = window.setInterval(() => {
+      setBusySeconds(Math.floor((Date.now() - startedAt) / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [busy])
 
   const poll = useCallback(async () => {
     if (!token || !jobId) return
@@ -268,7 +284,22 @@ function ManualCorrection() {
     )
     setBusy(false)
     if (result.status !== 'ok') {
-      setNotice({ tone: 'error', text: result.reason })
+      // A provider refusal is not an application failure: the engine keeps the
+      // stages it already stored, so the same two files can be submitted again
+      // to continue. Say that here, because the engine's own message cannot
+      // promise what this page will do with the click.
+      const providerProblem =
+        result.status === 'error' &&
+        (result.errorCode === 'PROVIDER_UNAVAILABLE' || result.code === 503)
+      const timedOut = result.status === 'error' && (result.code === 504 || result.code === 502)
+      setNotice({
+        tone: 'error',
+        text: providerProblem
+          ? `${result.reason} Submitting the same two files again continues from the stage that failed; the scheme and question structure already stored are reused.`
+          : timedOut
+            ? `${result.reason} The engine may still be working: check the history below before submitting again.`
+            : result.reason,
+      })
       return
     }
     const job = result.data
@@ -448,12 +479,22 @@ function ManualCorrection() {
               className="btn btn--primary"
               disabled={busy || !studentFile || !schemeFile || !token}
             >
-              {busy ? 'Preparing scheme and starting…' : 'Start real correction'}
+              {busy
+                ? `Preparing scheme and starting… ${formatClock(busySeconds)}`
+                : 'Start real correction'}
             </button>
-            <p className="mc-submit__hint">
-              The scheme is transcribed and checked before the job is stored. This can take a
-              minute and consumes provider quota; nothing is marked locally.
-            </p>
+            {busy ? (
+              <p className="mc-submit__hint" role="status">
+                The engine is reading the scheme, transcribing its mark points and checking them
+                against the paper. A scanned scheme can take several minutes; the request is still
+                open, so keep this tab open until the job is stored.
+              </p>
+            ) : (
+              <p className="mc-submit__hint">
+                The scheme is transcribed and checked before the job is stored. This can take a
+                minute and consumes provider quota; nothing is marked locally.
+              </p>
+            )}
           </div>
         </form>
 
