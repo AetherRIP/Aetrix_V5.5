@@ -183,6 +183,24 @@ def test_case_folding_never_hides_a_real_difference() -> None:
     assert equivalent("2X+3", "2x+3", ) is True
 
 
+def test_a_variable_before_a_bracket_is_a_product_not_a_function() -> None:
+    """``2x(x-5)`` reads as multiplication, not as a call to ``x``.
+
+    SymPy's parser read ``x(x-5)`` as an application of an undefined function
+    named ``x``, so a correct answer written with a variable in front of a
+    bracket simplified to something unequal to the scheme and was reported as
+    *different* — a false contradiction from the checker itself.  The four
+    discrepancies that sent Q23 and Q27 to review were of this shape.
+    """
+
+    assert equivalent("2x(x - 5)(x - 3)", "2x^3 - 16x^2 + 30x") is True
+    assert equivalent("(2x^2-10x)(x-3)", "2x(x - 5)(x - 3)") is True
+    assert equivalent("4x(2x + 5)", "8x^2+20x") is True
+    # Function names keep their names, and a real difference stays different.
+    assert equivalent("sin(x)", "sin(x)") is True
+    assert equivalent("2x(x - 5)(x - 3)", "2x^3 - 16x^2 - 30x") is False
+
+
 def test_an_implicitly_multiplied_answer_is_proven() -> None:
     mark = _mark(
         answer_check={

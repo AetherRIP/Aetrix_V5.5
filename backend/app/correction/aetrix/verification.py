@@ -61,15 +61,23 @@ _SYMBOLS = str.maketrans(
     }
 )
 #: Implicit multiplication after a number or a bracket: ``2x``, ``3(x+1)``,
-#: ``(x-3)(x+3)``.  A letter followed by ``(`` is left alone so ``sin(x)`` and
-#: friends keep their names.
+#: ``(x-3)(x+3)``.  A letter followed by ``(`` is left alone here so ``sin(x)``
+#: and friends keep their names; the single-letter product is handled below.
 _IMPLICIT = re.compile(r"(?<=[0-9)])\s*(?=[A-Za-z(])")
+#: A **single** variable immediately before a bracket is a product, not a
+#: function call: ``2x(x-5)`` is ``2*x*(x-5)``.  SymPy read ``x(x-5)`` as an
+#: application of an undefined function ``x``, so a correct answer written that
+#: way was simplified to something unequal to the scheme's answer and reported
+#: as *different* — a false contradiction produced by the checker itself.  A
+#: letter inside a longer name (``sin``, ``sqrt``, ``xy``) is never touched.
+_VARIABLE_BRACKET = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z])(\s*)\(")
 
 
 def _normalise(expression: str) -> str:
     text = expression.strip().rstrip(".").strip().translate(_SYMBOLS)
     text = text.replace("^", "**")
-    return _IMPLICIT.sub("*", text)
+    text = _IMPLICIT.sub("*", text)
+    return _VARIABLE_BRACKET.sub(r"\1*\2(", text)
 
 
 def _candidates(expression: str) -> list[str]:
