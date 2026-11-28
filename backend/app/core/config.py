@@ -365,6 +365,28 @@ def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
     }
 
 
+def resolve_prompt_root(package_file: Path, working_dir: Path) -> Path:
+    """The prompt assets of the build this process is running from.
+
+    ``prompts/`` ships beside the release root, not inside the installed
+    distribution, so the package-relative path is only correct when ``app`` is
+    imported from the source tree.  uvicorn puts the working directory on
+    ``sys.path`` and the API does; the worker is started from a console script,
+    so it imports the installed copy and the package-relative path lands in
+    ``site-packages``, where no manifest exists.  Both units run with the
+    working directory set to the release root, so that is the fallback, and a
+    directory only counts when the manifest is actually inside it.
+    """
+
+    package_root = Path(package_file).resolve().parents[2] / "prompts"
+    if (package_root / "manifest.json").is_file():
+        return package_root
+    working_root = Path(working_dir).resolve() / "prompts"
+    if (working_root / "manifest.json").is_file():
+        return working_root
+    return package_root
+
+
 class ProviderSettings(BaseModel):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     #: The one production marking model.  Configuration validation refuses any
@@ -450,7 +472,7 @@ class ProviderSettings(BaseModel):
     #: and no request is sent, so an outage costs no quota.
     circuit_breaker_seconds: float = Field(default=300.0, ge=0.0, le=3600.0)
     prompt_root: Path = Field(
-        default_factory=lambda: Path(__file__).resolve().parents[2] / "prompts"
+        default_factory=lambda: resolve_prompt_root(Path(__file__), Path.cwd())
     )
     #: Per-million-token list prices.  ``None`` means the price is unknown and
     #: the ledger records no cost rather than inventing one.
