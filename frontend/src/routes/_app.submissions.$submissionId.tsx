@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { DataState } from '../components/app/DataState'
 import { StatePanel } from '../components/app/StatePanel'
@@ -238,6 +238,16 @@ function verificationMessage(verification: Verification): string {
   return `This check recorded ${status}. This interface does not know how to interpret that kind of check, so read the stored detail before deciding.`
 }
 
+/**
+ * The unsent override a reviewer has typed for one question.
+ *
+ * Drafts live above the carousel because only one card is mounted at a time:
+ * holding them inside the card would throw away a stated reason the moment the
+ * reviewer looked at the next question. A draft is display state only — nothing
+ * is stored until the reviewer submits the form it belongs to.
+ */
+type Draft = { marks: string; reason: string }
+
 function QuestionRow({
   result,
   verifications,
@@ -247,6 +257,8 @@ function QuestionRow({
   recordVersion,
   onChanged,
   canReview,
+  draft,
+  onDraftChange,
 }: {
   result: QuestionResult
   verifications: Verification[]
@@ -256,9 +268,13 @@ function QuestionRow({
   recordVersion: number
   onChanged: () => void
   canReview: boolean
+  draft: Draft
+  onDraftChange: (draft: Draft) => void
 }) {
-  const [marks, setMarks] = useState(String(result.awarded_marks))
-  const [reason, setReason] = useState('')
+  const marks = draft.marks
+  const reason = draft.reason
+  const setMarks = (value: string) => onDraftChange({ marks: value, reason: draft.reason })
+  const setReason = (value: string) => onDraftChange({ marks: draft.marks, reason: value })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const state = questionState(result)
@@ -531,6 +547,12 @@ function SubmissionReview() {
   const session = useEngineSession()
   const [pageIndex, setPageIndex] = useState(1)
   const [flip, setFlip] = useState<'next' | 'prev'>('next')
+  // The evidence carousel pages through questions, never through script pages:
+  // its index is separate from `pageIndex` so neither navigation moves the other.
+  const [evidenceIndex, setEvidenceIndex] = useState(0)
+  const [evidenceSlide, setEvidenceSlide] = useState<'next' | 'prev'>('next')
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({})
+  const swipeStart = useRef<{ x: number; y: number } | null>(null)
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
   const [approvalNote, setApprovalNote] = useState('')
@@ -602,6 +624,13 @@ function SubmissionReview() {
     if (existing) existing.push(verification)
     else verificationsByQuestion[verification.question_id] = [verification]
   }
+  // One evidence card at a time. The count is the paper's own, so a shorter or
+  // longer run needs no change here; an index left past the end by a reload is
+  // pulled back to the last card rather than leaving the panel empty.
+  const evidenceTotal = orderedQuestions.length
+  const evidencePosition = evidenceTotal ? Math.min(evidenceIndex, evidenceTotal - 1) : 0
+  const activeQuestion = evidenceTotal ? orderedQuestions[evidencePosition] : null
+
   const doubleChecks = results
     ? results.verifications.filter((verification) => verification.kind === 'DOUBLE_CHECK')
     : []
@@ -620,6 +649,65 @@ function SubmissionReview() {
   function turn(delta: number) {
     setFlip(delta > 0 ? 'next' : 'prev')
     setPageIndex((value) => Math.min(Math.max(1, value + delta), Math.max(1, pageCount)))
+  }
+
+  /**
+   * Move one evidence card. The paper's first and last question are the ends of
+   * the road: wrapping would make "next" from the last card arrive on the first
+   * without saying so, so the control is disabled there instead.
+   */
+  function turnEvidence(delta: number) {
+    if (evidenceTotal === 0) return
+    setEvidenceSlide(delta > 0 ? 'next' : 'prev')
+    setEvidenceIndex((value) => Math.min(Math.max(0, value + delta), evidenceTotal - 1))
+  }
+
+  function draftFor(result: QuestionResult): Draft {
+    return drafts[result.id] ?? { marks: String(result.awarded_marks), reason: '' }
+  }
+
+  function setDraft(result: QuestionResult, draft: Draft) {
+    setDrafts((current) => ({ ...current, [result.id]: draft }))
+  }
+
+  /**
+   * A horizontal drag on the card pages it. A drag that starts on a control
+   * belongs to that control, and a mouse drag that selected text was a reading
+   * gesture, so neither is turned into a page turn.
+   */
+  function beginSwipe(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    const target = event.target as HTMLElement
+    if (target.closest('input, textarea, select, button, a, summary, details')) return
+    swipeStart.current = { x: event.clientX, y: event.clientY }
+  }
+
+  function endSwipe(event: React.PointerEvent<HTMLDivElement>) {
+    const start = swipeStart.current
+    swipeStart.current = null
+    if (!start) return
+    if (event.pointerType === 'mouse') {
+      const selection = window.getSelection()
+      if (selection && selection.toString().trim()) return
+    }
+    const dx = event.clientX - start.x
+    const dy = event.clientY - start.y
+    // A short or mostly vertical movement is a tap or a scroll, not a page turn.
+    if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy)) return
+    turnEvidence(dx < 0 ? 1 : -1)
+  }
+
+  /** Arrow keys page the carousel, except while the reviewer is editing a field. */
+  function evidenceKeys(event: React.KeyboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement
+    if (target.closest('input, textarea, select')) return
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      turnEvidence(-1)
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      turnEvidence(1)
+    }
   }
 
   async function approve() {
@@ -1096,27 +1184,80 @@ function SubmissionReview() {
                     </span>
                   </div>
 
-                  {orderedQuestions.length ? (
-                    <div className="rd-list">
-                      {orderedQuestions.map((question) => (
-                        <QuestionRow
-                          key={question.id}
-                          result={question}
-                          jobId={results.job_id}
-                          token={session.token}
-                          recordVersion={results.record_version}
-                          verifications={
-                            verificationsByQuestion[question.question_id] ?? []
-                          }
-                          review={
-                            results.reviews.find(
-                              (review) => review.question_id === question.question_id,
-                            ) ?? null
-                          }
-                          onChanged={reloadResults}
-                          canReview={canReview}
-                        />
-                      ))}
+                  {activeQuestion ? (
+                    <div className="rd-carousel">
+                      <div className="rd-carousel__bar">
+                        <button
+                          type="button"
+                          className="btn btn--small btn--outline"
+                          aria-label="Previous question"
+                          disabled={evidencePosition <= 0}
+                          onClick={() => turnEvidence(-1)}
+                        >
+                          Previous
+                        </button>
+                        <span className="rd-carousel__count mono" aria-live="polite">
+                          {evidencePosition + 1} / {evidenceTotal}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn--small btn--outline"
+                          aria-label="Next question"
+                          disabled={evidencePosition >= evidenceTotal - 1}
+                          onClick={() => turnEvidence(1)}
+                        >
+                          Next
+                        </button>
+                      </div>
+
+                      {/*
+                       * Focusable so the arrow keys work without a mouse. A
+                       * drag pages the card, but a drag that begins on an input,
+                       * button or disclosure is left to that control, so moving
+                       * between questions can never submit or discard anything.
+                       */}
+                      <div
+                        className="rd-carousel__stage"
+                        role="group"
+                        aria-roledescription="carousel"
+                        aria-label="Evidence cards, one question at a time"
+                        tabIndex={0}
+                        onKeyDown={evidenceKeys}
+                        onPointerDown={beginSwipe}
+                        onPointerUp={endSwipe}
+                        onPointerCancel={endSwipe}
+                      >
+                        <div
+                          key={activeQuestion.id}
+                          className="rd-carousel__slide"
+                          data-slide={evidenceSlide}
+                        >
+                          <QuestionRow
+                            result={activeQuestion}
+                            jobId={results.job_id}
+                            token={session.token}
+                            recordVersion={results.record_version}
+                            verifications={
+                              verificationsByQuestion[activeQuestion.question_id] ?? []
+                            }
+                            review={
+                              results.reviews.find(
+                                (review) =>
+                                  review.question_id === activeQuestion.question_id,
+                              ) ?? null
+                            }
+                            onChanged={reloadResults}
+                            canReview={canReview}
+                            draft={draftFor(activeQuestion)}
+                            onDraftChange={(draft) => setDraft(activeQuestion, draft)}
+                          />
+                        </div>
+                      </div>
+
+                      <p className="rd-carousel__hint app-hint">
+                        One question at a time. Use Previous and Next, the left and right
+                        arrow keys, or swipe the card.
+                      </p>
                     </div>
                   ) : (
                     <p className="app-card__body">

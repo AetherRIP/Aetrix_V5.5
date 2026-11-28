@@ -726,6 +726,28 @@ function questionRow(page: Page, questionId: string) {
   return page.getByRole('article', { name: `Question ${questionId}` })
 }
 
+/**
+ * The evidence panel shows one question at a time, so a test that asserts on a
+ * later question pages to it first. Every test opens on the first card, so
+ * walking forward always reaches the question it asks for.
+ */
+async function showQuestion(page: Page, questionId: string) {
+  const card = questionRow(page, questionId)
+  const stage = page.locator('.rd-carousel__stage')
+  const next = page.getByRole('button', { name: 'Next question' })
+  const previous = page.getByRole('button', { name: 'Previous question' })
+
+  for (let step = 0; step < 60 && (await card.count()) === 0; step += 1) {
+    const label = await stage.locator('article').getAttribute('aria-label')
+    const shown = label?.replace('Question ', '') ?? ''
+    const forward = shown.localeCompare(questionId, undefined, { numeric: true }) < 0
+    if (forward && (await next.isEnabled())) await next.click()
+    else await previous.click()
+  }
+
+  await expect(card).toBeVisible()
+}
+
 test.describe('verification UI', () => {
   test('a completed and fully verified paper says both facts', async ({ page }) => {
     const questions = [paperQuestions()[0]]
@@ -788,11 +810,14 @@ test.describe('verification UI', () => {
     ]
 
     for (const [questionId, label] of expectations) {
+      await showQuestion(page, questionId)
       await expect(questionRow(page, questionId).getByText(label, { exact: true })).toBeVisible()
     }
 
     await page.screenshot({ path: `${SHOTS}/02-page-all-kinds.png` })
+    await showQuestion(page, '1a')
     await questionRow(page, '1a').screenshot({ path: `${SHOTS}/02-row-full.png` })
+    await showQuestion(page, '2a')
     await questionRow(page, '2a').scrollIntoViewIfNeeded()
     await page.screenshot({ path: `${SHOTS}/02-page-failure.png` })
   })
@@ -800,18 +825,22 @@ test.describe('verification UI', () => {
   test('an unknown verification kind is shown by name and never as success', async ({ page }) => {
     await openReview(page)
 
+    await showQuestion(page, '5a')
     const unknown = questionRow(page, '5a').getByText(
       'Unrecognised check (PROVENANCE) · VERIFIED',
       { exact: true },
     )
     await expect(unknown).toBeVisible()
     await expect(unknown).toHaveAttribute('data-tone', 'neutral')
+    await showQuestion(page, '5b')
     await expect(
       questionRow(page, '5b').getByText('Unrecognised check (MATHEMATICAL_V2) · CONTRADICTED', {
         exact: true,
       }),
     ).toBeVisible()
 
+    // 5b is the visible card now, so return to 5a before capturing it.
+    await showQuestion(page, '5a')
     await questionRow(page, '5a').scrollIntoViewIfNeeded()
     await questionRow(page, '5a').screenshot({ path: `${SHOTS}/03-unknown-kind.png` })
   })
@@ -853,6 +882,7 @@ test.describe('verification UI', () => {
   test('a missing required check is explained, not shown as a pass', async ({ page }) => {
     await openReview(page)
 
+    await showQuestion(page, '1b')
     const row = questionRow(page, '1b')
     await expect(row.getByText('Partially verified', { exact: true })).toBeVisible()
     await expect(row.getByText('No independent reading of this question was bought.')).toBeVisible()
@@ -865,6 +895,7 @@ test.describe('verification UI', () => {
   test('a question shows the evidence and reason behind its checks', async ({ page }) => {
     await openReview(page)
 
+    await showQuestion(page, '2a')
     const row = questionRow(page, '2a')
     await expect(row.getByText('“gradient = 5”')).toBeVisible()
     await expect(row.getByText('“y = 3x + 2”')).toBeVisible()
@@ -901,8 +932,13 @@ test.describe('verification UI', () => {
     expect(overflow).toBeLessThanOrEqual(1)
 
     await page.screenshot({ path: `${SHOTS}/09-narrow-top.png` })
+    await showQuestion(page, '2a')
+    await expect(page.getByRole('button', { name: 'Next question' })).toBeVisible()
     await questionRow(page, '2a').scrollIntoViewIfNeeded()
     await page.screenshot({ path: `${SHOTS}/09-narrow-question.png` })
+    await page
+      .getByRole('region', { name: 'Question evidence' })
+      .screenshot({ path: `${SHOTS}/09-narrow-pane.png` })
   })
 
   test('an unavailable engine withholds verification instead of implying a pass', async ({ page }) => {
@@ -983,5 +1019,138 @@ test.describe('verification UI', () => {
     await expect(page.getByText('TRANSCRIPTION · DIFFERS', { exact: true })).toBeVisible()
 
     await page.screenshot({ path: `${SHOTS}/10-preview-verifications.png` })
+  })
+
+  test('the evidence panel shows one question at a time with its position', async ({ page }) => {
+    await openReview(page)
+
+    const region = page.getByRole('region', { name: 'Question evidence' })
+    const count = region.locator('.rd-carousel__count')
+
+    await expect(count).toHaveText('1 / 14')
+    await expect(questionRow(page, '1a')).toBeVisible()
+    // Only the card being reviewed is mounted; the rest of the paper is not a
+    // wall of hidden text behind it.
+    await expect(questionRow(page, '1b')).toHaveCount(0)
+    await expect(region.getByRole('button', { name: 'Previous question' })).toBeDisabled()
+
+    await region.getByRole('button', { name: 'Next question' }).click()
+
+    await expect(count).toHaveText('2 / 14')
+    await expect(questionRow(page, '1b')).toBeVisible()
+    await expect(questionRow(page, '1a')).toHaveCount(0)
+
+    await region.screenshot({ path: `${SHOTS}/13-carousel-pane.png` })
+    await page.screenshot({ path: `${SHOTS}/13-carousel-second-card.png` })
+  })
+
+  test('the carousel is keyboard-operable and stops at the last question', async ({ page }) => {
+    await openReview(page)
+
+    const region = page.getByRole('region', { name: 'Question evidence' })
+    const count = region.locator('.rd-carousel__count')
+    const stage = region.locator('.rd-carousel__stage')
+
+    await stage.focus()
+    await page.keyboard.press('ArrowRight')
+    await expect(count).toHaveText('2 / 14')
+    await page.keyboard.press('ArrowRight')
+    await expect(count).toHaveText('3 / 14')
+    await page.keyboard.press('ArrowLeft')
+    await expect(count).toHaveText('2 / 14')
+    await page.keyboard.press('ArrowLeft')
+    await expect(count).toHaveText('1 / 14')
+
+    // The first question is as far back as the paper goes.
+    await page.keyboard.press('ArrowLeft')
+    await expect(count).toHaveText('1 / 14')
+
+    const next = region.getByRole('button', { name: 'Next question' })
+    for (let step = 1; step < 14; step += 1) await next.click()
+
+    await expect(count).toHaveText('14 / 14')
+    await expect(questionRow(page, '7b')).toBeVisible()
+    await expect(next).toBeDisabled()
+    await expect(region.getByRole('button', { name: 'Previous question' })).toBeEnabled()
+  })
+
+  test('a swipe turns one card and a short drag turns none', async ({ page }) => {
+    await openReview(page)
+
+    const count = page
+      .getByRole('region', { name: 'Question evidence' })
+      .locator('.rd-carousel__count')
+    const stage = page.locator('.rd-carousel__stage')
+
+    const touch = (type: 'pointerdown' | 'pointerup', clientX: number) =>
+      stage.dispatchEvent(type, { pointerType: 'touch', clientX, clientY: 320, isPrimary: true })
+
+    await touch('pointerdown', 300)
+    await touch('pointerup', 280)
+    await expect(count).toHaveText('1 / 14')
+
+    await touch('pointerdown', 300)
+    await touch('pointerup', 160)
+    await expect(count).toHaveText('2 / 14')
+
+    await touch('pointerdown', 160)
+    await touch('pointerup', 300)
+    await expect(count).toHaveText('1 / 14')
+  })
+
+  test('paging keeps a typed override and submits nothing', async ({ page }) => {
+    const writes: string[] = []
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname
+      if (request.method() !== 'GET' && path.startsWith('/api/v1/')) {
+        writes.push(`${request.method()} ${path}`)
+      }
+    })
+
+    await openReview(page)
+    await showQuestion(page, '2a')
+
+    // 2a needs review, so its override disclosure is already open.
+    const card = questionRow(page, '2a')
+    const reason = card.getByRole('textbox', { name: 'Reason for changing question 2a' })
+    await reason.fill('Checking the award against the approved scheme.')
+    await card.getByRole('spinbutton', { name: 'Mark for question 2a' }).fill('3')
+
+    await page.getByRole('button', { name: 'Next question' }).click()
+    await expect(questionRow(page, '2b')).toBeVisible()
+
+    await page.getByRole('button', { name: 'Previous question' }).click()
+    const restored = questionRow(page, '2a')
+    await expect(
+      restored.getByRole('textbox', { name: 'Reason for changing question 2a' }),
+    ).toHaveValue('Checking the award against the approved scheme.')
+    await expect(
+      restored.getByRole('spinbutton', { name: 'Mark for question 2a' }),
+    ).toHaveValue('3')
+
+    // Navigating is not submitting: nothing was overridden or reviewed.
+    expect(writes).toEqual([])
+  })
+
+  test('the script pager and the evidence carousel page independently', async ({ page }) => {
+    await openReview(page)
+
+    const evidenceCount = page
+      .getByRole('region', { name: 'Question evidence' })
+      .locator('.rd-carousel__count')
+    const script = page.getByRole('region', { name: 'Script pages' })
+    const pageCount = script.locator('.rd-pager__count')
+
+    await expect(pageCount).toHaveText('1 / 2')
+
+    await page.getByRole('button', { name: 'Next question' }).click()
+    await page.getByRole('button', { name: 'Next question' }).click()
+    await expect(evidenceCount).toHaveText('3 / 14')
+    await expect(pageCount).toHaveText('1 / 2')
+
+    await script.getByRole('button', { name: 'Next' }).click()
+    await expect(pageCount).toHaveText('2 / 2')
+    await expect(script.locator('.rd-pane__note')).toHaveText('Page 2 of 2')
+    await expect(evidenceCount).toHaveText('3 / 14')
   })
 })

@@ -382,11 +382,6 @@ input[type='file'].app-input::file-selector-button {
 
 /* evidence ledger */
 
-.rd-list {
-  display: grid;
-  margin-top: var(--s-3);
-}
-
 .rd-row {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
@@ -1738,11 +1733,6 @@ textarea.app-input {
 
 /* ── evidence ledger ─────────────────────────────────────────────────── */
 
-.rd-list {
-  gap: 2px;
-  margin-top: 16px;
-}
-
 .rd-row {
   grid-template-columns: 78px minmax(0, 1fr);
   padding: 16px 14px;
@@ -2061,6 +2051,81 @@ textarea.app-input {
 @media (max-width: 559px) {
   .rd-override__form .app-input:not(.app-input--narrow) {
     flex-basis: 100%;
+  }
+}
+
+/* ── evidence carousel ───────────────────────────────────────────────── */
+
+/* Forty questions read as forty cards rather than one unbroken ledger: one card
+ * at a time, the paper's own count beside the controls, and the card filling the
+ * pane it sits in. */
+.rd-carousel {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.rd-carousel__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.rd-carousel__bar .btn {
+  flex: none;
+  min-width: 6.5rem;
+}
+
+.rd-carousel__count {
+  font-size: 0.6875rem;
+  letter-spacing: 0.08em;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.rd-carousel__stage {
+  border-radius: var(--r-md);
+  outline-offset: 6px;
+  /* Vertical scrolling stays native on touch; horizontal drags page the card. */
+  touch-action: pan-y;
+  cursor: grab;
+}
+
+.rd-carousel__stage:active {
+  cursor: grabbing;
+}
+
+/* The card is the only card, so the top hairline it carried in the ledger would
+   double the rule above it. */
+.rd-carousel__stage .rd-row {
+  border-top: 0;
+}
+
+.rd-carousel__slide {
+  animation: rd-flip-next 280ms var(--ease-out) both;
+}
+
+.rd-carousel__slide[data-slide='prev'] {
+  animation-name: rd-flip-prev;
+}
+
+.rd-carousel__hint {
+  margin: 0;
+  color: var(--text-3);
+}
+
+@media (max-width: 559px) {
+  .rd-carousel__bar .btn {
+    min-width: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rd-carousel__slide {
+    animation: none !important;
   }
 }
 
