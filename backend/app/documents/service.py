@@ -275,6 +275,7 @@ class DocumentService:
     def page_images(
         self, tenant_id: uuid.UUID, document_id: uuid.UUID
     ) -> list[tuple[DocumentPage, bytes]]:
+        """Every rendered page of a document, in page order."""
         pages = self.pages(tenant_id, document_id)
         images: list[tuple[DocumentPage, bytes]] = []
         for page in pages:
@@ -286,3 +287,22 @@ class DocumentService:
                     f"A rendered page is missing from storage (page {page.page_index}).",
                 ) from error
         return images
+
+
+def pages_without_text_beyond(
+    pages: list[tuple[DocumentPage, bytes]], cap: int
+) -> list[int]:
+    """Pages past *cap* that carry no text layer, so would contribute nothing.
+
+    Extraction sends the first ``cap`` pages as images and every later page as
+    text.  A scanned page has no text layer, so a page past the cap that is not
+    sent as an image reaches the model as an empty string: its mark points would
+    simply be missing from the transcription.  Callers refuse the document
+    instead of transcribing a paper with a silent hole in it.
+    """
+
+    return [
+        int(page.page_index)
+        for index, (page, _image) in enumerate(pages)
+        if index >= cap and not (page.text_excerpt or "").strip()
+    ]

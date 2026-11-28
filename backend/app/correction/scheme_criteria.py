@@ -41,6 +41,9 @@ class CoverageReport:
     problems: list[str] = field(default_factory=list)
     total_expected: int = 0
     total_criteria: int = 0
+    #: The total the transcription declared for itself, when it declared one.
+    #: It is the reply's own arithmetic, not the paper's coverage.
+    declared_total: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -54,6 +57,7 @@ class CoverageReport:
             "questions": len(self.lines),
             "total_expected": self.total_expected,
             "total_criteria": self.total_criteria,
+            "declared_total": self.declared_total,
             "problems": list(self.problems),
             "shortfall": [
                 {
@@ -113,6 +117,99 @@ def children_by_parent(structure: Any) -> dict[str, list[str]]:
             str(sub["question_id"]) for sub in subquestions if not sub.get("excluded")
         ]
     return mapping
+
+
+#: Punctuation a printed question identifier uses for decoration rather than
+#: meaning.  One transcription of a scanned scheme writes ``1(a)`` where the next
+#: writes ``1a``; both name the same printed question.  Only decoration is
+#: removed, so digits and letters still have to agree exactly, and two leaves
+#: that differ by punctuation alone are reported as ambiguous instead of merged.
+_IDENTIFIER_DECORATION = frozenset(".,:-\u2013\u2014()[]{}")
+
+
+def canonical_question_id(value: str) -> str:
+    """The spelling-independent form of a printed question identifier."""
+
+    return "".join(
+        character
+        for character in str(value).casefold()
+        if not character.isspace() and character not in _IDENTIFIER_DECORATION
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionIdResolution:
+    """How one transcription's question ids map onto the blueprint's leaves."""
+
+    #: Transcribed identifier -> blueprint leaf it names.
+    mapping: dict[str, str]
+    #: Identifiers that spell more than one leaf, so cannot be mapped safely.
+    ambiguous: tuple[str, ...]
+    #: Identifiers that spell no leaf at all.
+    unknown: tuple[str, ...]
+
+    @property
+    def renamed(self) -> dict[str, str]:
+        """Only the identifiers whose spelling had to be reconciled."""
+
+        return {raw: leaf for raw, leaf in self.mapping.items() if raw != leaf}
+
+
+def resolve_question_ids(
+    document: dict[str, Any], structure: Any
+) -> QuestionIdResolution:
+    """Map each transcribed question id onto the blueprint leaf it spells.
+
+    The blueprint is an independent reading of the same printed pages, so the
+    two transcriptions do not agree on identifier decoration: the criteria reply
+    says ``1(a)`` where the blueprint says ``1a``.  That is one question written
+    two ways, and storing the reply's spelling would leave rows the paper's own
+    leaf could never find.  Only spelling is reconciled here — a leaf must still
+    be named by exactly one identifier, and marks are not touched — and an
+    identifier that could mean two different leaves is reported rather than
+    guessed.
+    """
+
+    leaves = list(blueprint_leaves(structure))
+    canonical: dict[str, list[str]] = defaultdict(list)
+    for leaf in leaves:
+        canonical[canonical_question_id(leaf)].append(leaf)
+    exact = set(leaves)
+    mapping: dict[str, str] = {}
+    ambiguous: list[str] = []
+    unknown: list[str] = []
+    for entry in document.get("questions") or []:
+        raw = str(entry.get("question_id", "")).strip()
+        if not raw or raw in mapping:
+            continue
+        if raw in exact:
+            mapping[raw] = raw
+            continue
+        candidates = canonical[canonical_question_id(raw)]
+        if len(candidates) == 1:
+            mapping[raw] = candidates[0]
+        elif candidates:
+            ambiguous.append(raw)
+        else:
+            unknown.append(raw)
+    return QuestionIdResolution(
+        mapping=mapping,
+        ambiguous=tuple(ambiguous),
+        unknown=tuple(unknown),
+    )
+
+
+def with_resolved_question_ids(
+    document: dict[str, Any], resolution: QuestionIdResolution
+) -> dict[str, Any]:
+    """The same transcription, with each question id written as its leaf."""
+
+    questions: list[dict[str, Any]] = []
+    for entry in document.get("questions") or []:
+        raw = str(entry.get("question_id", "")).strip()
+        leaf = resolution.mapping.get(raw)
+        questions.append({**entry, "question_id": leaf} if leaf and leaf != raw else entry)
+    return {**document, "questions": questions}
 
 
 def validate(document: dict[str, Any], structure: Any) -> CoverageReport:
@@ -294,10 +391,14 @@ def validate(document: dict[str, Any], structure: Any) -> CoverageReport:
     report.total_criteria = sum(line.criteria_marks for line in report.lines)
     declared = document.get("total_marks")
     if isinstance(declared, int) and declared != report.total_expected:
-        report.problems.append(
-            f"the document declares {declared} marks but the blueprint carries "
-            f"{report.total_expected}"
-        )
+        # The declared total is the reply's own arithmetic over the scheme it
+        # just read, and it drifts on long scanned papers.  Every leaf above is
+        # already required to carry exactly the paper's marks, so a declared
+        # number that disagrees with those marks cannot make the rules cover any
+        # more or less of the paper: it is a mis-count to record, not a reason to
+        # throw away an exact transcription.  Blueprint extraction derives its
+        # total for the same reason.
+        report.declared_total = declared
     if report.total_criteria != report.total_expected:
         report.problems.append(
             f"the criteria carry {report.total_criteria} marks in total, "

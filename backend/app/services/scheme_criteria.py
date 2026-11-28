@@ -40,8 +40,10 @@ from ..correction.scheme_criteria import (
     criteria_readiness,
     criteria_rules_hash,
     iter_criteria,
+    resolve_question_ids,
     rows_as_document,
     validate,
+    with_resolved_question_ids,
 )
 from ..db.models import (
     ExamBlueprintVersion,
@@ -50,7 +52,7 @@ from ..db.models import (
     MarkSchemeVersion,
 )
 from ..db.repositories import BlueprintRepository, MarkSchemeRepository
-from ..documents.service import DocumentService
+from ..documents.service import DocumentService, pages_without_text_beyond
 from ..prompts.registry import PromptRegistry
 from ..providers.base import LLMInput
 from ..providers.json import parse_json_text
@@ -311,18 +313,27 @@ class SchemeCriteriaService:
             max_output_tokens=32768,
         )
         payload = self._parse(result)
+        # The blueprint is a second, independent reading of the same printed
+        # pages, so the two do not always agree on identifier decoration: this
+        # reply says "1(a)" where the blueprint says "1a".  Reconciling that
+        # spelling is not reconciling the rules — every leaf is still required,
+        # marks are still compared exactly, and nothing is invented below — but
+        # the stored rows must carry the paper's own identifier or marking could
+        # never find them.
+        resolution = resolve_question_ids(payload, blueprint.structure)
+        payload = with_resolved_question_ids(payload, resolution)
         coverage = validate(payload, blueprint.structure)
         if not coverage.complete:
             # Nothing is written for a transcription that does not cover the
             # paper: a partial set would look like a scheme and mark with holes.
             raise AppError(
                 ErrorCode.EXTRACTION_INVALID,
-                "The transcribed criteria do not cover this paper exactly, so "
-                "nothing was stored. Review the scheme pages and extract again.",
+                self._coverage_refusal(coverage),
                 details={
                     "usage_id": str(result.usage_id),
                     "problems": list(coverage.problems)[:40],
                     "shortfall": coverage.describe()["shortfall"][:40],
+                    "reconciled_question_ids": resolution.renamed,
                 },
             )
 
@@ -339,9 +350,13 @@ class SchemeCriteriaService:
                 "questions": len(coverage.lines),
                 "criteria": len(rows),
                 "total_marks": coverage.total_criteria,
+                # The rows above are the authority; a reply whose own total
+                # disagreed is recorded so a reviewer can see the mis-count.
+                "declared_total": coverage.declared_total,
                 "usage_id": str(result.usage_id),
                 "prompt_id": result.prompt.prompt_id,
                 "prompt_version": result.prompt.version,
+                "reconciled_question_ids": resolution.renamed,
             },
         )
         self.session.commit()
@@ -760,6 +775,29 @@ class SchemeCriteriaService:
             )
         return document
 
+    @staticmethod
+    def _coverage_refusal(coverage: CoverageReport) -> str:
+        """The refusal, naming what a person actually has to fix.
+
+        "Review the scheme pages and extract again" on its own left every failed
+        attempt indistinguishable from a provider fault, so the validator's own
+        findings travel in the message a teacher reads.
+        """
+
+        if coverage.problems:
+            named = "; ".join(coverage.problems[:4])
+            remaining = len(coverage.problems) - 4
+            if remaining > 0:
+                named = f"{named}; and {remaining} more"
+            detail = f"Rejected: {named}."
+        else:
+            detail = "The coverage check recorded no finding."
+        return (
+            "The transcribed criteria do not cover this paper exactly, so "
+            f"nothing was stored. {detail} Review the scheme pages and "
+            "extract again."
+        )
+
     def _inputs(self, document, blueprint: ExamBlueprintVersion) -> list[LLMInput]:
         expected = blueprint_leaves(blueprint.structure)
         listing = "\n".join(
@@ -775,9 +813,23 @@ class SchemeCriteriaService:
                 "ids. Their marks must add up to the marks listed."
             )
         ]
-        for index, (page, image) in enumerate(
-            self.documents.page_images(blueprint.tenant_id, document.id)
-        ):
+        pages = self.documents.page_images(blueprint.tenant_id, document.id)
+        unreadable = pages_without_text_beyond(pages, MAX_IMAGE_PAGES)
+        if unreadable:
+            raise AppError(
+                ErrorCode.DOCUMENT_REJECTED,
+                "This scheme has more pages than transcription reads as images "
+                f"({MAX_IMAGE_PAGES}), and page(s) "
+                f"{', '.join(str(page) for page in unreadable[:10])} carry no "
+                "text layer, so their mark points would be missing from the "
+                "transcription. Nothing was transcribed; split the scheme so "
+                "every page is within the limit and extract again.",
+                details={
+                    "max_image_pages": MAX_IMAGE_PAGES,
+                    "pages_without_text": unreadable,
+                },
+            )
+        for index, (page, image) in enumerate(pages):
             if index < MAX_IMAGE_PAGES:
                 inputs.append(
                     LLMInput.text_part(f"\n--- scheme page {page.page_index} ---\n")

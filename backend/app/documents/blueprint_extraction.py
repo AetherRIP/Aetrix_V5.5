@@ -27,7 +27,7 @@ from ..schemas.blueprint import BlueprintStructure
 from ..services.exams import BlueprintService
 from ..services.provider_calls import ProviderCallResult, ProviderCallService
 from ..storage.base import Storage
-from .service import DocumentService
+from .service import DocumentService, pages_without_text_beyond
 
 #: How many scheme pages are sent as images.  A 21-page scanned scheme is
 #: comfortably inside this, and the provider accepts far more image input.
@@ -161,6 +161,21 @@ class BlueprintExtractionService:
                 "The mark-scheme document is not processed and available for extraction.",
             )
         images = self.documents.page_images(principal.tenant_id, document.id)
+        unreadable = pages_without_text_beyond(images, MAX_IMAGE_PAGES)
+        if unreadable:
+            raise AppError(
+                ErrorCode.DOCUMENT_REJECTED,
+                "This scheme has more pages than extraction reads as images "
+                f"({MAX_IMAGE_PAGES}), and page(s) "
+                f"{', '.join(str(page) for page in unreadable[:10])} carry no "
+                "text layer, so their questions would be missing from the "
+                "structure. Nothing was extracted; split the scheme so every "
+                "page is within the limit and extract again.",
+                details={
+                    "max_image_pages": MAX_IMAGE_PAGES,
+                    "pages_without_text": unreadable,
+                },
+            )
         inputs: list[LLMInput] = []
         for index, (page, image) in enumerate(images):
             # A scanned scheme has no text layer, so a page sent as text alone is
