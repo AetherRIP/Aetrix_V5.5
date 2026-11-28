@@ -2,33 +2,109 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ...core.config import Settings, get_settings
 from ...core.errors import AppError, ErrorCode
 from ...core.security import Principal, ensure_uploader
 from ...db.models import CorrectionJob
-from ...db.session import get_db_session
+from ...db.session import get_db_session, session_scope
 from ...prompts.registry import PromptRegistry
+from ...providers.base import LLMProvider
 from ...schemas.api import JobRead
-from ...services.manual_corrections import ManualCorrectionInput, ManualCorrectionService
+from ...services.manual_corrections import (
+    ManualCorrectionInput,
+    ManualCorrectionService,
+    manual_correction_key,
+)
 from ...services.provider_calls import ProviderCallService
 from ...storage.base import Storage
-from ..deps import get_principal, get_prompt_registry, get_provider_calls, get_storage
+from ..deps import (
+    get_principal,
+    get_prompt_registry,
+    get_provider,
+    get_storage,
+)
 
 router = APIRouter(prefix="/manual-corrections", tags=["manual-corrections"])
 
 
-def _service(
-    session: Session,
+class _IntakeGuard:
+    """Serialise intakes for the same two files inside this process.
+
+    The intake holds a request open for minutes and spends provider quota before
+    it can answer.  A second click, or a retry after a proxy timeout, has to wait
+    for the first intake instead of sending the same transcription again; the job
+    the first one committed is what the second one then returns.
+
+    The lock is acquired in the worker thread, never on the event loop: waiting
+    here must not stop the API from answering everything else.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._entries: dict[str, tuple[threading.Lock, int]] = {}
+
+    @contextmanager
+    def hold(self, key: str) -> Iterator[None]:
+        with self._mutex:
+            lock, waiters = self._entries.get(key, (threading.Lock(), 0))
+            self._entries[key] = (lock, waiters + 1)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._mutex:
+                held, waiters = self._entries[key]
+                if waiters <= 1:
+                    self._entries.pop(key, None)
+                else:
+                    self._entries[key] = (held, waiters - 1)
+
+
+_INTAKE = _IntakeGuard()
+
+
+def _create_intake(
+    principal: Principal,
+    payload: ManualCorrectionInput,
     settings: Settings,
     storage: Storage,
     registry: PromptRegistry,
-    provider_calls: ProviderCallService,
-) -> ManualCorrectionService:
-    return ManualCorrectionService(session, settings, storage, registry, provider_calls)
+    provider: LLMProvider,
+) -> JobRead:
+    """Run one intake on its own session, in the thread pool.
+
+    The intake is synchronous work: SQLAlchemy sessions, PDF rendering and two
+    provider transcription calls that can each run for minutes.  Running it on
+    the event loop of this single-process server froze every other request for
+    the duration, so the whole deployment looked dead while one scheme was being
+    transcribed.  The session is opened here, in the thread that uses it, because
+    a request-scoped session belongs to the event-loop thread that opened it and
+    is not shared between threads.
+    """
+
+    key = manual_correction_key(principal, payload)
+    with _INTAKE.hold(key), session_scope(settings) as session:
+        service = ManualCorrectionService(
+            session,
+            settings,
+            storage,
+            registry,
+            ProviderCallService(session, settings, provider, registry),
+        )
+        # The response is built while the session is open.  Returning the ORM
+        # row would hand a detached instance to the event loop, and reading an
+        # unloaded column there raises DetachedInstanceError instead of a job.
+        return JobRead.model_validate(service.create(principal, payload))
 
 
 @router.post("", response_model=JobRead, status_code=status.HTTP_201_CREATED)
@@ -43,11 +119,10 @@ async def create_manual_correction(
     paper_code: str = Form(default=""),
     marking_mode: str = Form(default=""),
     principal: Principal = Depends(get_principal),
-    session: Session = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
     storage: Storage = Depends(get_storage),
     registry: PromptRegistry = Depends(get_prompt_registry),
-    provider_calls: ProviderCallService = Depends(get_provider_calls),
+    provider: LLMProvider = Depends(get_provider),
 ) -> JobRead:
     ensure_uploader(principal)
     mode = (marking_mode or "").strip().upper() or None
@@ -80,10 +155,15 @@ async def create_manual_correction(
         ),
         question_paper_bytes=paper_bytes,
     )
-    job = _service(session, settings, storage, registry, provider_calls).create(
-        principal, payload
+    return await run_in_threadpool(
+        _create_intake,
+        principal,
+        payload,
+        settings,
+        storage,
+        registry,
+        provider,
     )
-    return JobRead.model_validate(job)
 
 
 @router.get("", response_model=list[JobRead])
