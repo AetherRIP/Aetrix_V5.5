@@ -23,6 +23,7 @@ CURRENT="$ROOT/current"
 SHARED="$ROOT/shared"
 STATE="$ROOT/deploy"
 API_UNIT=aetrix-api
+WORKER_UNIT=aetrix-worker
 HEALTH_URL=http://127.0.0.1:8000/health
 READY_URL=http://127.0.0.1:8000/ready
 HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-60}
@@ -43,13 +44,30 @@ health() {
   [ "$health_code" = "200" ] && [ "$ready_code" = "200" ]
 }
 
+services_active() {
+  # The API proves itself over HTTP; the worker has no port, so its unit state is
+  # the only immediate evidence that it started.  Checking it here means a
+  # release whose worker will not come up fails activation now rather than
+  # surfacing later as jobs that never leave the queue.
+  systemctl is-active --quiet "$API_UNIT" && systemctl is-active --quiet "$WORKER_UNIT"
+}
+
 wait_healthy() {
   local deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if health; then return 0; fi
+    if health && services_active; then return 0; fi
     sleep 3
   done
   return 1
+}
+
+restart_services() {
+  # Both units run the release through /opt/aetrix/current, so both must be
+  # restarted when the symlink moves.  A worker left on the previous release
+  # keeps running code that no longer matches the API it shares a database, a
+  # prompt registry and a provider configuration with.
+  systemctl restart "$API_UNIT"
+  systemctl restart "$WORKER_UNIT"
 }
 
 point_current() {
@@ -105,7 +123,7 @@ cmd_activate() {
     return 0
   fi
 
-  systemctl restart "$API_UNIT"
+  restart_services
   if wait_healthy; then
     echo "$rid" > "$STATE/active"
     log "activated $rid"
@@ -117,7 +135,7 @@ cmd_activate() {
   if [ -n "$previous" ] && [ "$previous" != "$rid" ]; then
     log "rolling back to $previous"
     point_current "$previous"
-    systemctl restart "$API_UNIT"
+    restart_services
     if wait_healthy; then
       echo "$previous" > "$STATE/active"
       log "rollback to $previous succeeded"
@@ -139,7 +157,7 @@ cmd_rollback() {
   local doomed; doomed=$(current_release)
   log "rolling back $doomed -> $previous (database is NOT downgraded)"
   point_current "$previous"
-  systemctl restart "$API_UNIT"
+  restart_services
   if wait_healthy; then
     echo "$previous" > "$STATE/active"
     # Allow rolling forward again by recording what we just left.
