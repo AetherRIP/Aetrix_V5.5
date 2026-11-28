@@ -667,6 +667,73 @@ def transcribe_targets(
     return rank_transcription_targets(rows, readings=readings, skip=skip)[:budget]
 
 
+#: The signal a reading carries when it was bought to ground an award rather than
+#: because a risk rule fired.
+SIGNAL_EVIDENCE_REQUIRED = "EVIDENCE_REQUIRED"
+
+
+def evidence_coverage_targets(
+    rows: Iterable[Any],
+    *,
+    covered: set[str] | None = None,
+    budget: int,
+    ranking: Sequence[TranscriptionTarget] | None = None,
+) -> list[TranscriptionTarget]:
+    """The readings the evidence promise requires, riskiest award first.
+
+    A quotation is only compared with the script when a blind reading of the page
+    is bought, so a review mode's risk budget cannot be the only reason a reading
+    is bought: a paper that awards marks on more questions than that budget buys
+    readings for would leave the rest ungrounded.  Those questions are exactly
+    the ones this returns — awarded, decided, and with no evidence check stored
+    yet — in the ranking's order so the riskiest awards are read first when the
+    budget is smaller than the paper.
+
+    A question whose award is zero is not returned: its concern is the zero, and
+    the risk policy already decides whether that earns a reading.  ``covered``
+    holds the questions whose evidence was already checked, so a resumed job does
+    not pay for the same reading twice.
+
+    The row's ``processing_state`` is deliberately *not* consulted.  A question
+    sent to a person because its evidence was never compared with the script sits
+    in ``NEEDS_REVIEW``, and selecting on the decided states alone would leave it
+    unread on every later attempt: the very rows a resumed run must finish would
+    be the only ones it could never buy a reading for.
+    """
+
+    if budget <= 0:
+        return []
+    covered = covered or set()
+    order = {target.question_id: target.rank for target in ranking or ()}
+    pending: list[TranscriptionTarget] = []
+    for row in rows:
+        question_id = str(getattr(row, "question_id", "") or "")
+        if not question_id or question_id in covered:
+            continue
+        try:
+            awarded = int(getattr(row, "awarded_marks", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if awarded <= 0:
+            continue
+        pending.append(
+            TranscriptionTarget(
+                question_id=question_id,
+                score=0.0,
+                reasons=(
+                    f"{SIGNAL_EVIDENCE_REQUIRED}: {awarded} mark(s) are recorded "
+                    "here and no check has compared this question's quoted "
+                    "evidence with the script.",
+                ),
+                signals=(SIGNAL_EVIDENCE_REQUIRED,),
+                max_marks=int(getattr(row, "max_marks", 0) or 0),
+                rank=order.get(question_id, 0),
+            )
+        )
+    pending.sort(key=lambda item: (item.rank or 10**6, _natural_key(item.question_id)))
+    return pending[:budget]
+
+
 __all__ = [
     "BLIND_CONTEXT_FIELDS",
     "CONCERN_DIFFERS",
@@ -687,6 +754,7 @@ __all__ = [
     "PAGE_SOURCE_MAPPING",
     "PAGE_SOURCE_SINGLE_PAGE",
     "PAGE_SOURCE_UNAVAILABLE",
+    "SIGNAL_EVIDENCE_REQUIRED",
     "STATUS_ABSENT",
     "STATUS_AGREES",
     "STATUS_DIFFERS",
@@ -699,6 +767,7 @@ __all__ = [
     "blind_question_context",
     "classify_independence",
     "compare_transcripts",
+    "evidence_coverage_targets",
     "header_is_blind",
     "marking_model_set",
     "normalise_text",

@@ -59,6 +59,7 @@ from ...db.models import (
     Assignment,
     CorrectionJob,
     CriterionResult,
+    Document,
     DocumentPage,
     ExamBlueprintVersion,
     MarkingEvidence,
@@ -86,12 +87,14 @@ from .. import (
     evidence,
     evidence_check,
     page_coverage,
+    page_images,
     provenance,
     recovery,
     runs,
     sampling,
     scheme_check,
     transcription,
+    transcription_batch,
     transcription_compare,
 )
 from .. import (
@@ -171,6 +174,10 @@ PROMPT_MARKING = "aetrix_v5_5_marking"
 PROMPT_MARKING_WHOLE_PAPER = "aetrix_v5_5_marking_whole_paper"
 PROMPT_DOUBLE_CHECK = "aetrix_v5_5_double_check"
 PROMPT_TRANSCRIPTION = "aetrix_v5_5_transcription"
+#: The asset that reads several questions answered on one page set in a single
+#: request.  It is a separate identity, so a batched reading can never be
+#: mistaken for the per-question prompt in the provenance of a verdict.
+PROMPT_TRANSCRIPTION_BATCH = "aetrix_v5_5_transcription_batch"
 
 #: The prompt versions whose reply contract asks for the page each quotation is
 #: written on.  Requiring a page from a prompt that never offered one would
@@ -181,6 +188,35 @@ PROMPT_TRANSCRIPTION = "aetrix_v5_5_transcription"
 PAGE_ATTRIBUTION_PROMPTS = frozenset(
     {f"{PROMPT_MARKING}:v4", f"{PROMPT_MARKING_WHOLE_PAPER}:v2"}
 )
+
+
+def pending_mapping_documents(
+    session: Session, tenant_id: uuid.UUID, document_ids: list[uuid.UUID]
+) -> list[uuid.UUID]:
+    """Which of these documents still need a page-to-question mapping.
+
+    Only ``MAPPED`` is final.  ``PARTIAL`` and ``UNVERIFIED`` mean pages were
+    never located — usually because the image mapper could not read them on that
+    attempt — and treating those as done would freeze the paper's coverage gap:
+    every later attempt would report the same unmapped pages and none could close
+    them.  The answer comes from the document's own recorded status, in one query.
+    """
+
+    if not document_ids:
+        return []
+    statuses = dict(
+        session.execute(
+            select(Document.id, Document.mapping_status).where(
+                Document.tenant_id == tenant_id,
+                Document.id.in_(document_ids),
+            )
+        ).all()
+    )
+    return [
+        document_id
+        for document_id in document_ids
+        if statuses.get(document_id) != "MAPPED"
+    ]
 
 
 def page_attribution_required(prompt_version: str | None) -> bool:
@@ -208,9 +244,35 @@ TRANSCRIPTION_RESPONSE_SCHEMA = {
     },
     "required": ["question_id", "transcript", "confidence"],
 }
+#: A batch reply carries one reading per question that was asked.  Each entry has
+#: the shape of a single-question reply, so the comparison that follows a reading
+#: never depends on which request shape carried it.
+TRANSCRIPTION_BATCH_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "readings": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "question_id": {"type": "STRING"},
+                    "evidence_status": {
+                        "type": "STRING",
+                        "enum": ["WRITTEN", "ABSENT", "ILLEGIBLE"],
+                    },
+                    "transcript": {"type": "STRING", "nullable": True},
+                    "confidence": {"type": "NUMBER"},
+                    "review_reasons": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["question_id", "transcript", "confidence"],
+            },
+        }
+    },
+    "required": ["readings"],
+}
 #: What a blind reader may say it found: writing, no writing, or writing it
 #: cannot read.  Illegible is not an empty answer.
-_EVIDENCE_STATUSES = frozenset({"WRITTEN", "ABSENT", "ILLEGIBLE"})
+_EVIDENCE_STATUSES = transcription_batch.EVIDENCE_STATUSES
 _RETRYABLE = {
     ErrorCode.PROVIDER_UNAVAILABLE,
     ErrorCode.SERVICE_NOT_READY,
@@ -598,6 +660,94 @@ class PaperOutcome:
     detail: dict[str, Any] = field(default_factory=dict)
 
 
+def _parse_blind_reply(text: str) -> tuple[str | None, str, float | None]:
+    """One single-question transcription reply, normalised.
+
+    A reply that is not an object, names an unknown evidence status or states a
+    transcript that is not text is unreadable, and unreadable is recorded as
+    ``ILLEGIBLE`` rather than as an empty answer.  A reader that says nothing is
+    written and then transcribes something, or says work is written and returns
+    nothing, has contradicted itself and is illegible too.
+    """
+
+    try:
+        payload = parse_json_text(text)
+        if not isinstance(payload, dict):
+            raise ValueError("the transcription reply is not a JSON object")
+        evidence_status = "WRITTEN"
+        declared = payload.get("evidence_status")
+        if declared is not None:
+            if str(declared).strip().upper() not in _EVIDENCE_STATUSES:
+                raise ValueError("the transcription reply's evidence_status is unknown")
+            evidence_status = str(declared).strip().upper()
+        raw = payload.get("transcript")
+        if raw is not None and not isinstance(raw, str):
+            raise ValueError("the transcription reply's transcript is not text")
+        transcript = raw
+        confidence: float | None = float(payload.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        transcript, evidence_status, confidence = None, "ILLEGIBLE", None
+    if evidence_status == "ABSENT" and (transcript or "").strip():
+        evidence_status = "ILLEGIBLE"
+    if evidence_status == "WRITTEN" and not (transcript or "").strip():
+        evidence_status = "ILLEGIBLE"
+    return transcript, evidence_status, confidence
+
+
+def _select_transcription_pages(
+    question_id: str,
+    *,
+    pages: list[DocumentPage],
+    mapped: dict[str, list[str]],
+    citations: dict[str, list[str]],
+    owners: dict[str, set[str]],
+    page_limit: int,
+) -> transcription.PageSelection:
+    """Resolve one question's pages, refusing a cap the request cannot carry.
+
+    Configuration validation already rejects a configured limit above the
+    request ceiling; a deployment that bypassed it must still not be served by
+    silently dropping pages, so the question is recorded as unavailable.
+    """
+
+    request_cap = transcription.TRANSCRIPTION_REQUEST_MAX_PAGES
+    if page_limit > request_cap:
+        return transcription.PageSelection(
+            page_ids=(),
+            page_indices=(),
+            source=transcription.PAGE_SOURCE_UNAVAILABLE,
+            reason=f"CONFIGURATION_EXCEEDS_REQUEST_CAP:{page_limit}>{request_cap}",
+        )
+    return transcription.resolve_transcription_pages(
+        question_id,
+        pages=pages,
+        mapped=mapped,
+        citations=citations,
+        owners=owners,
+        max_pages=page_limit,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _BlindReading:
+    """One question's reading, and the provenance of the request that took it.
+
+    ``batch`` names the other questions that were read in the same request and is
+    empty for a single-question reading, so the verdict records how the reading
+    was bought and a shared request can never look like a decision of its own.
+    """
+
+    transcript: str | None
+    evidence_status: str
+    confidence: float | None
+    model: str | None
+    usage_id: uuid.UUID | None
+    raw_text: str
+    prompt_version: str | None
+    images: dict[str, object] = field(default_factory=dict)
+    batch: tuple[str, ...] = ()
+
+
 @dataclass
 class _MarkingRun:
     """The state one execution needs, passed explicitly (the pipeline is shared)."""
@@ -635,6 +785,14 @@ class _MarkingRun:
     #: The models that answered this run's marking requests.  A transcription
     #: from one of these verifies the prompt, not the reading.
     marking_models: set[str] = field(default_factory=set)
+    #: The encoded form of each page, once per execution: the same page is read
+    #: for several questions and re-encoding it is work nobody pays for.
+    page_image_cache: page_images.EncodedPageCache = field(
+        default_factory=page_images.EncodedPageCache
+    )
+    #: The rendered bytes of each page, so a page set shared by several readings
+    #: is read from storage once rather than once per question.
+    page_bytes: dict[str, bytes] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
     def assert_marking_prompt_stable(self, rows: list[QuestionResult]) -> None:
@@ -940,7 +1098,7 @@ class _MarkingRun:
 
     def _transcription_inputs(
         self, leaf: tuple[str, int, str | None, str], *, pages: list[DocumentPage]
-    ) -> tuple[LLMInput, ...]:
+    ) -> tuple[tuple[LLMInput, ...], dict[str, object]]:
         """Pages and the question only — no marks, scheme, award or expected answer.
 
         The header is built by ``transcription.blind_question_context``, which is
@@ -954,7 +1112,8 @@ class _MarkingRun:
         the builder cannot thin a request the caller decided to send.  A set over
         the request ceiling is refused here rather than silently truncated, which
         is what makes ``TRANSCRIPTION_REQUEST_MAX_PAGES`` true rather than
-        advisory.
+        advisory, and the rendered pages are re-encoded to fit the request's
+        image budget rather than refused, always with every page still present.
         """
 
         question_id, _max_marks, answer_type, _parent_id = leaf
@@ -967,12 +1126,187 @@ class _MarkingRun:
                 "a truncated script.",
                 details={"pages": len(pages), "max_pages": ceiling},
             )
-        return (
+        fitted = self._fitted_pages(pages)
+        parts: list[LLMInput] = [
             LLMInput.text_part(
                 transcription.blind_question_context(question_id, answer_type)
-            ),
-            *self._page_inputs(pages, cap=len(pages)),
+            )
+        ]
+        for page, image in zip(pages, fitted.images, strict=True):
+            parts.append(
+                LLMInput.text_part(
+                    f"Page {page.page_index} of {len(pages)} supplied. This is the "
+                    "page's number in the student's own document; cite it as the "
+                    "component's page."
+                )
+            )
+            parts.append(LLMInput.image_part(image, fitted.mime))
+        return tuple(parts), fitted.describe()
+
+    def _page_image(self, page: DocumentPage) -> bytes:
+        """One rendered page, read from storage at most once per execution."""
+
+        cached = self.page_bytes.get(page.storage_key)
+        if cached is not None:
+            return cached
+        try:
+            data = self.storage.read(page.storage_key)
+        except StorageError as error:
+            raise AppError(
+                ErrorCode.SERVICE_NOT_READY,
+                f"A rendered page is missing from storage (page {page.page_index}).",
+            ) from error
+        self.page_bytes[page.storage_key] = data
+        return data
+
+    def _fitted_pages(self, pages: list[DocumentPage]) -> page_images.FittedImages:
+        """Every page of one request, encoded to fit the image budget.
+
+        The rendered bytes are read once per page per execution and the JPEG
+        encode is memoised, so two questions answered on the same page encode and
+        transmit it once.  A set that cannot be made to fit raises, and the caller
+        records that question as unavailable: no page is ever dropped.
+        """
+
+        try:
+            return page_images.fit_page_images(
+                [self._page_image(page) for page in pages],
+                budget_bytes=int(self.settings.marking.transcription_max_image_bytes),
+                keys=[page.storage_key for page in pages],
+                cache=self.page_image_cache,
+            )
+        except page_images.ImageBudgetError as error:
+            raise AppError(
+                ErrorCode.CONFIGURATION_ERROR,
+                "The pages of this reading cannot be sent within the image "
+                f"budget: {error}",
+                details={"reason": "IMAGE_BUDGET"},
+            ) from error
+
+    def _transcription_batch_inputs(
+        self, questions: list[tuple[str, str | None]], *, pages: list[DocumentPage]
+    ) -> tuple[tuple[LLMInput, ...], dict[str, object]]:
+        """One page set carrying several blind questions, and no marks anywhere.
+
+        Each question's header comes from the same allowlist the single reading
+        uses, so a shared request cannot tell the reader anything a single request
+        would not: no maximum marks, no scheme reference, no expected answer and no
+        earlier reading.  The page set is carried whole, and a set above the
+        request ceiling is refused rather than truncated.
+        """
+
+        ceiling = transcription.TRANSCRIPTION_REQUEST_MAX_PAGES
+        if len(pages) > ceiling:
+            raise AppError(
+                ErrorCode.CONFIGURATION_ERROR,
+                "A transcription request cannot carry this many pages; the "
+                "question must be reported as unavailable instead of being sent "
+                "a truncated script.",
+                details={"pages": len(pages), "max_pages": ceiling},
+            )
+        fitted = self._fitted_pages(pages)
+        parts: list[LLMInput] = [
+            LLMInput.text_part(
+                "These questions were answered on the supplied pages. Read each "
+                "one from its own writing and return one entry per question."
+            )
+        ]
+        for question_id, answer_type in questions:
+            parts.append(
+                LLMInput.text_part(
+                    transcription.blind_question_context(question_id, answer_type)
+                )
+            )
+        for page, image in zip(pages, fitted.images, strict=True):
+            parts.append(
+                LLMInput.text_part(
+                    f"Page {page.page_index} of {len(pages)} supplied. This is the "
+                    "page's number in the student's own document; cite it as the "
+                    "component's page."
+                )
+            )
+            parts.append(LLMInput.image_part(image, fitted.mime))
+        return tuple(parts), fitted.describe()
+
+    def _prompt_identity(self, call: Any, prompt_id: str) -> str:
+        """The identity of the prompt that actually answered, not the newest one."""
+
+        version = getattr(getattr(call, "prompt", None), "version", None)
+        return f"{prompt_id}:v{version}" if version is not None else prompt_id
+
+    def read_blind(
+        self, leaf: tuple[str, int, str | None, str], *, pages: list[DocumentPage]
+    ) -> _BlindReading:
+        """One question, one request: the reading this engine has always bought."""
+
+        inputs, images = self._transcription_inputs(leaf, pages=pages)
+        call = self.call_model(
+            leaf,
+            prompt_id=PROMPT_TRANSCRIPTION,
+            purpose="transcription",
+            inputs=inputs,
+            response_schema=TRANSCRIPTION_RESPONSE_SCHEMA,
+            max_output_tokens=2048,
         )
+        transcript, evidence_status, confidence = _parse_blind_reply(call.response.text)
+        return _BlindReading(
+            transcript=transcript,
+            evidence_status=evidence_status,
+            confidence=confidence,
+            model=call.response.model,
+            usage_id=call.usage_id,
+            raw_text=call.response.text,
+            prompt_version=self._prompt_identity(call, PROMPT_TRANSCRIPTION),
+            images=images,
+        )
+
+    def read_blind_batch(
+        self, batch: transcription_batch.ReadingBatch, *, pages: list[DocumentPage]
+    ) -> tuple[dict[str, _BlindReading], transcription_batch.BatchReply]:
+        """One request for every question answered on this page set.
+
+        The reply is accepted one question at a time by
+        ``transcription_batch.parse_batch_reply``.  A question it did not cover is
+        absent from the returned mapping, and the caller buys that question its own
+        request: one bad entry costs one request, never the group.
+        """
+
+        questions: list[tuple[str, str | None]] = []
+        for question_id in batch.question_ids:
+            leaf = self.leaf_by_question.get(question_id)
+            questions.append((question_id, leaf[2] if leaf else None))
+        inputs, images = self._transcription_batch_inputs(questions, pages=pages)
+        call = self.call_model(
+            (batch.question_ids[0], 0, None, batch.question_ids[0]),
+            prompt_id=PROMPT_TRANSCRIPTION_BATCH,
+            purpose="transcription",
+            inputs=inputs,
+            response_schema=TRANSCRIPTION_BATCH_RESPONSE_SCHEMA,
+            max_output_tokens=min(8192, 1024 + 768 * len(batch.question_ids)),
+        )
+        try:
+            payload: object = parse_json_text(call.response.text)
+        except ValueError:
+            payload = None
+        reply = transcription_batch.parse_batch_reply(
+            payload, expected=batch.question_ids
+        )
+        prompt_version = self._prompt_identity(call, PROMPT_TRANSCRIPTION_BATCH)
+        readings = {
+            question_id: _BlindReading(
+                transcript=reading.transcript,
+                evidence_status=reading.evidence_status,
+                confidence=reading.confidence,
+                model=call.response.model,
+                usage_id=call.usage_id,
+                raw_text=call.response.text,
+                prompt_version=prompt_version,
+                images=images,
+                batch=batch.question_ids,
+            )
+            for question_id, reading in reply.readings.items()
+        }
+        return readings, reply
 
     def _transcription_page_maps(
         self, rows: list[QuestionResult]
@@ -2587,6 +2921,12 @@ class AetrixPipeline(CorrectionPipeline):
             self._discard(session, current.id, created)
             return PipelineOutcome(JobState.CANCELLED, {"reason": "cancelled during marking"})
 
+        mapping_detail = self._map_pages(working)
+        if self._cancelled(session, current.id):
+            self._discard(session, current.id, created)
+            return PipelineOutcome(
+                JobState.CANCELLED, {"reason": "cancelled during page mapping"}
+            )
         rows = results.list_for_job(tenant_id, current.id)
         transcription_detail = self._transcribe(working, rows)
         if transcription_detail is not None:
@@ -2722,6 +3062,7 @@ class AetrixPipeline(CorrectionPipeline):
             "review_mode": policy.mode,
             "review_reasons": review_reasons[:20],
             "scheme_findings": list(dict.fromkeys(working.scheme_findings))[:20],
+            "page_mapping": mapping_detail,
             "transcription": transcription_detail,
             "double_check": double_check,
             "evidence_gate": evidence_gate,
@@ -2743,9 +3084,15 @@ class AetrixPipeline(CorrectionPipeline):
         # A transcription disagreement is a failure of this run's own reading, so
         # it fails validation exactly as an integrity finding does: a later stage
         # that happens to balance arithmetically cannot hide it.
-        validation_failed = validation_failed_for(
-            rows, working.integrity_findings
-        ) or bool(transcription_detail and transcription_detail.get("differences"))
+        # Only this run's own output can invalidate it: an integrity finding, or a
+        # reply the pipeline could not parse.  A *disagreement* is different in
+        # kind.  It is a question-level check result that already keeps that one
+        # question in review, and folding it into run-level validation let a single
+        # disputed reading refuse the whole paper: every question the engine had
+        # decided would disappear from the submission's result because another
+        # question's reading differed.  Those questions still go to a person; the
+        # rest are presented.
+        validation_failed = validation_failed_for(rows, working.integrity_findings)
         # A teacher can cancel while the last stage is finishing.  The guard is the
         # point after which the run would start presenting itself, so a cancelled
         # job must not reach it: its rows are discarded like every other stage's.
@@ -3103,6 +3450,123 @@ class AetrixPipeline(CorrectionPipeline):
 
         return detail, created, unresolved
 
+    # -- page mapping ------------------------------------------------------
+    def _map_pages(self, working: _MarkingRun) -> dict[str, Any] | None:
+        """Map this script's pages to the approved blueprint before reading it.
+
+        A blind reading is independent only if the *page* it reads was chosen
+        without asking the marking pass.  With no stored mapping the selector
+        falls back to the pages this run's own quotations cite, and the reading is
+        recorded as circular: it confirms what is on that page, not that the page
+        is the one the question is on, which is enough to keep every question in
+        front of a person.  Mapping is deterministic when the page carries text
+        labels and one model call per page when it does not, and it is a property
+        of the document and blueprint version, so it is taken once and reused.
+
+        Nothing here changes an award and nothing here blocks the paper: a mapping
+        that cannot be taken leaves the questions to the citation fallback exactly
+        as they were.
+        """
+
+        from ...documents.mapping import PageQuestionMapper
+
+        current = working.job
+        settings = working.settings
+        session = working.session
+        pages = list(working.readable)
+        if not pages:
+            return None
+        if (
+            not settings.marking.require_evidence_for_award
+            or int(settings.marking.evidence_check_max_questions) <= 0
+        ):
+            return None
+        tenant_id = current.tenant_id
+        document_ids = sorted({page.document_id for page in pages})
+        # A mapping is only reused when the document records itself fully mapped.
+        # A partial mapping means some pages were never located — usually because
+        # the image mapper failed on them — and treating that as final would freeze
+        # the paper's coverage gap forever: every later attempt would report the
+        # same unmapped pages and no attempt could close them.
+        document_ids = pending_mapping_documents(session, tenant_id, document_ids)
+        if not document_ids:
+            return {"status": "ALREADY_MAPPED", "documents": 0}
+
+        mapper = PageQuestionMapper(
+            session, settings, working.storage, provider_calls=working.calls
+        )
+        outcomes: list[dict[str, Any]] = []
+        for document_id in document_ids:
+            try:
+                result = mapper.map(tenant_id, document_id, current.blueprint_version_id)
+            except AppError as error:
+                # A mapping the mapper refuses is recorded, never guessed; the
+                # marking pass's own attribution stays the only page source.
+                session.rollback()
+                outcomes.append(
+                    {
+                        "document_id": str(document_id),
+                        "status": "UNAVAILABLE",
+                        "reason": error.code.value,
+                    }
+                )
+                continue
+            outcomes.append(
+                {
+                    "document_id": str(document_id),
+                    "status": result.status,
+                    "mappings": len(result.mappings),
+                    "reasons": list(result.reasons)[:10],
+                }
+            )
+        session.commit()
+        unavailable = [item for item in outcomes if item["status"] == "UNAVAILABLE"]
+        runs.record_run(
+            session,
+            job=current,
+            stage=runs.STAGE_MAPPING,
+            outcome=runs.OUTCOME_REVIEW if unavailable else runs.OUTCOME_OK,
+            detail={"documents": len(document_ids), "results": outcomes},
+        )
+        session.commit()
+        return {"documents": len(document_ids), "results": outcomes}
+
+    def _read_blind(
+        self,
+        working: _MarkingRun,
+        *,
+        target: transcription.TranscriptionTarget,
+        leaf: tuple[str, int, str | None, str],
+        pages: list[DocumentPage],
+        batch: transcription_batch.ReadingBatch | None,
+        incoming: dict[str, _BlindReading],
+        attempted: set[tuple[str, ...]],
+        batch_log: list[dict[str, Any]],
+        counts: dict[str, Any],
+    ) -> _BlindReading:
+        """This question's reading, sharing a request when the page set allows.
+
+        A group is attempted once per execution.  Every member's reading is left
+        in ``incoming``; a member the reply did not cover keeps no entry and is
+        given its own request when the loop reaches it, so one unusable entry
+        costs one request rather than the group.  A group of one is the
+        single-question request this stage has always made, unchanged.
+        """
+
+        question_id = target.question_id
+        if batch is not None and batch.shared and batch.question_ids not in attempted:
+            attempted.add(batch.question_ids)
+            readings, reply = working.read_blind_batch(batch, pages=pages)
+            counts["batch_requests"] += 1
+            counts["batch_questions"] += len(readings)
+            counts["batch_fallbacks"] += len(reply.retry)
+            batch_log.append({**batch.describe(), **reply.describe()})
+            incoming.update(readings)
+            reading = incoming.pop(question_id, None)
+            if reading is not None:
+                return reading
+        return working.read_blind(leaf, pages=pages)
+
     # -- independent double check -----------------------------------------
     def _transcribe(
         self, working: _MarkingRun, rows: list[QuestionResult]
@@ -3122,7 +3586,19 @@ class AetrixPipeline(CorrectionPipeline):
         policy = working.policy
         session = working.session
         current = working.job
-        if not settings.marking.transcription_enabled or policy.transcription_budget <= 0:
+        # The evidence promise ("no award is decided until its quotations were
+        # compared with the script") is not a review mode's sample: it needs a
+        # reading per awarded question, bounded by the operator's coverage budget.
+        # A mode's ``transcription_budget`` still buys the extra readings its risk
+        # signals ask for.
+        coverage_budget = (
+            int(settings.marking.evidence_check_max_questions)
+            if settings.marking.require_evidence_for_award
+            else 0
+        )
+        if not settings.marking.transcription_enabled or (
+            policy.transcription_budget <= 0 and coverage_budget <= 0
+        ):
             # A skipped stage is recorded, not merely absent: an auditor must be
             # able to tell "not bought" from "crashed before recording".
             runs.record_run(
@@ -3136,6 +3612,7 @@ class AetrixPipeline(CorrectionPipeline):
                         if not settings.marking.transcription_enabled
                         else f"review mode {policy.mode} buys no independent reading"
                     ),
+                    "evidence_coverage_budget": coverage_budget,
                     **policy.describe(),
                 },
             )
@@ -3174,7 +3651,25 @@ class AetrixPipeline(CorrectionPipeline):
         ranking = transcription.rank_transcription_targets(
             rows, readings=quotes, skip=existing
         )
-        targets = ranking[: policy.transcription_budget]
+        risk_targets = ranking[: policy.transcription_budget]
+        covered_evidence = set(
+            session.scalars(
+                select(VerificationResult.question_id).where(
+                    VerificationResult.job_id == current.id,
+                    VerificationResult.kind == "EVIDENCE",
+                )
+            )
+        )
+        coverage = transcription.evidence_coverage_targets(
+            rows,
+            covered=covered_evidence,
+            budget=coverage_budget,
+            ranking=ranking,
+        )
+        selected = {target.question_id for target in risk_targets}
+        targets = risk_targets + [
+            target for target in coverage if target.question_id not in selected
+        ]
 
         counts = {
             "agreements": 0,
@@ -3188,11 +3683,18 @@ class AetrixPipeline(CorrectionPipeline):
             "unverified_award": 0,
             "evidence_failures": 0,
             "evidence_unverified": 0,
+            # How the readings were bought: shared requests, the questions they
+            # carried, and questions the reply left out and had to be bought
+            # again on their own.
+            "batch_requests": 0,
+            "batch_questions": 0,
+            "batch_fallbacks": 0,
         }
         if not targets:
             return {
                 "enabled": True,
                 "checked": 0,
+                "evidence_required": len(coverage),
                 "disagreements": [],
                 **counts,
             }
@@ -3204,13 +3706,54 @@ class AetrixPipeline(CorrectionPipeline):
         pages_by_id = {str(page.id): page for page in working.readable}
         mapped, cited, owners = working._transcription_page_maps(rows)
         page_limit = int(settings.marking.transcription_max_pages)
-        request_cap = transcription.TRANSCRIPTION_REQUEST_MAX_PAGES
         # All the models that marked anything in this job, and the one that
         # produced each question's accepted reply: independence is decided from
         # those identities, never from the configured chain.
         marking_models, marking_model_by_question = working.marking_model_identities(
             rows
         )
+        # Every question's pages are resolved before the first request, so the
+        # questions that could share a request can be seen: a batch is only ever a
+        # group whose page sets are identical, never two questions on two pages.
+        selections: dict[str, transcription.PageSelection] = {}
+        for target in targets:
+            if by_id.get(target.question_id) is None:
+                continue
+            if working.leaf_by_question.get(target.question_id) is None:
+                continue
+            selections[target.question_id] = _select_transcription_pages(
+                target.question_id,
+                pages=working.readable,
+                mapped=mapped,
+                citations=cited,
+                owners=owners,
+                page_limit=page_limit,
+            )
+        batch_limit = int(
+            getattr(settings.marking, "transcription_batch_max_questions", 1) or 1
+        )
+        batches = transcription_batch.plan_batches(
+            [
+                (
+                    target.question_id,
+                    selections[target.question_id].page_ids,
+                    selections[target.question_id].page_indices,
+                )
+                for target in targets
+                if target.question_id in selections
+                and selections[target.question_id].available
+            ],
+            max_questions=batch_limit,
+        )
+        batch_of = {
+            question_id: batch for batch in batches for question_id in batch.question_ids
+        }
+        # Readings taken by a shared request, and the groups already attempted, so
+        # a member the reply left out gets its own request rather than re-buying
+        # the whole group.
+        incoming: dict[str, _BlindReading] = {}
+        attempted_batches: set[tuple[str, ...]] = set()
+        batch_log: list[dict[str, Any]] = []
         for target in targets:
             if self._cancelled(session, current.id):
                 break
@@ -3221,31 +3764,21 @@ class AetrixPipeline(CorrectionPipeline):
             recorded = transcription.recorded_readings(
                 row.student_answer, quotes.get(target.question_id, ())
             )
-            if page_limit > request_cap:
-                # Configuration validation rejects this, and a deployment that
-                # bypassed it must not be served by silently dropping pages.
-                selection = transcription.PageSelection(
-                    page_ids=(),
-                    page_indices=(),
-                    source=transcription.PAGE_SOURCE_UNAVAILABLE,
-                    reason=(
-                        f"CONFIGURATION_EXCEEDS_REQUEST_CAP:{page_limit}>{request_cap}"
-                    ),
-                )
-            else:
-                selection = transcription.resolve_transcription_pages(
-                    target.question_id,
-                    pages=working.readable,
-                    mapped=mapped,
-                    citations=cited,
-                    owners=owners,
-                    max_pages=page_limit,
-                )
+            selection = selections.get(
+                target.question_id
+            ) or _select_transcription_pages(
+                target.question_id,
+                pages=working.readable,
+                mapped=mapped,
+                citations=cited,
+                owners=owners,
+                page_limit=page_limit,
+            )
             page_sources[target.question_id] = selection.as_dict()
             unavailable: str | None = (
                 None if selection.available else (selection.reason or "NO_PAGE_MAPPING")
             )
-            inputs: tuple[LLMInput, ...] | None = None
+            chosen: list[DocumentPage] = []
             if unavailable is None:
                 chosen = [
                     pages_by_id[page_id]
@@ -3254,16 +3787,7 @@ class AetrixPipeline(CorrectionPipeline):
                 ]
                 if not chosen:
                     unavailable = "NO_PAGE_IMAGE"
-                else:
-                    inputs = working._transcription_inputs(leaf, pages=chosen)
-                    image_bytes = sum(len(part.image or b"") for part in inputs)
-                    budget_bytes = settings.marking.transcription_max_image_bytes
-                    if image_bytes > budget_bytes:
-                        unavailable = (
-                            f"IMAGE_PAYLOAD_EXCEEDED:{image_bytes}>{budget_bytes}"
-                        )
-                        inputs = None
-            if unavailable is not None or inputs is None:
+            if unavailable is not None:
                 # No request is spent on a question nobody can locate, and the
                 # question is not silently accepted either: the reading is
                 # recorded as unavailable and the award goes to a person.
@@ -3308,13 +3832,16 @@ class AetrixPipeline(CorrectionPipeline):
                 session.commit()
                 continue
             try:
-                call = working.call_model(
-                    leaf,
-                    prompt_id=PROMPT_TRANSCRIPTION,
-                    purpose="transcription",
-                    inputs=inputs,
-                    response_schema=TRANSCRIPTION_RESPONSE_SCHEMA,
-                    max_output_tokens=2048,
+                reading = self._read_blind(
+                    working,
+                    target=target,
+                    leaf=leaf,
+                    pages=chosen,
+                    batch=batch_of.get(target.question_id),
+                    incoming=incoming,
+                    attempted=attempted_batches,
+                    batch_log=batch_log,
+                    counts=counts,
                 )
             except AppError as error:
                 # No model is permitted to read a script blindly, so the reading
@@ -3326,8 +3853,33 @@ class AetrixPipeline(CorrectionPipeline):
                 # produced the marks.
                 if error.code in _RETRYABLE:
                     raise RetryablePipelineError(str(error)) from error
-                unavailable = f"TRANSCRIPTION_UNAVAILABLE:{error.code.value}"
+                # A page set that cannot be sent without losing a page is a fact
+                # about the pages, not about the provider: it is recorded the way
+                # an unlocatable page is, and no request was spent on it.
+                image_refused = error.details.get("reason") == "IMAGE_BUDGET"
+                unavailable = (
+                    f"IMAGE_PAYLOAD_REFUSED:{error.message[:200]}"
+                    if image_refused
+                    else f"TRANSCRIPTION_UNAVAILABLE:{error.code.value}"
+                )
                 counts["unavailable"] += 1
+                detail: dict[str, Any] = {
+                    "status": "UNAVAILABLE",
+                    "reason": unavailable,
+                    "page_source": selection.source,
+                    "pages": list(selection.page_indices),
+                    "original_answer": row.student_answer,
+                    "recorded": recorded,
+                    "selection": list(target.reasons),
+                }
+                if image_refused:
+                    detail["ranking"] = {
+                        "rank": target.rank,
+                        "score": target.score,
+                        "signals": list(target.signals),
+                    }
+                else:
+                    detail["message"] = str(error)[:400]
                 working._persist_verifications(
                     row.question_id,
                     VerificationOutcome(review_required=False, reasons=[], records=[]),
@@ -3335,16 +3887,7 @@ class AetrixPipeline(CorrectionPipeline):
                         VerificationRecord(
                             kind="TRANSCRIPTION",
                             status="UNVERIFIABLE",
-                            detail={
-                                "status": "UNAVAILABLE",
-                                "reason": unavailable,
-                                "message": str(error)[:400],
-                                "page_source": selection.source,
-                                "pages": list(selection.page_indices),
-                                "original_answer": row.student_answer,
-                                "recorded": recorded,
-                                "selection": list(target.reasons),
-                            },
+                            detail=detail,
                         )
                     ],
                 )
@@ -3354,10 +3897,16 @@ class AetrixPipeline(CorrectionPipeline):
                     severity=SEVERITY_POSSIBLE,
                     message=(
                         "An independent reading of this question could not be "
-                        "taken, because no model is permitted to perform it. "
-                        "The award rests on an unverified extraction, so a "
-                        "person must confirm what is written. "
-                        f"{error.message}"
+                        f"taken ({unavailable}). The award rests on an unverified "
+                        "extraction, so a person must confirm what is written."
+                        if image_refused
+                        else (
+                            "An independent reading of this question could not be "
+                            "taken, because no model is permitted to perform it. "
+                            "The award rests on an unverified extraction, so a "
+                            "person must confirm what is written. "
+                            f"{error.message}"
+                        )
                     ),
                 )
                 row.review_required = True
@@ -3365,42 +3914,11 @@ class AetrixPipeline(CorrectionPipeline):
                 row.processing_state = ProcessingState.NEEDS_REVIEW.value
                 session.commit()
                 continue
-            if prompt_version is None:
-                version = getattr(call.prompt, "version", None)
-                prompt_version = (
-                    f"{PROMPT_TRANSCRIPTION}:v{version}"
-                    if version is not None
-                    else PROMPT_TRANSCRIPTION
-                )
-            transcript: str | None = None
-            confidence: float | None = None
-            evidence_status = "WRITTEN"
-            try:
-                payload = parse_json_text(call.response.text)
-                if not isinstance(payload, dict):
-                    raise ValueError("the transcription reply is not a JSON object")
-                declared = payload.get("evidence_status")
-                if declared is not None:
-                    if str(declared).strip().upper() not in _EVIDENCE_STATUSES:
-                        raise ValueError(
-                            "the transcription reply's evidence_status is unknown"
-                        )
-                    evidence_status = str(declared).strip().upper()
-                raw = payload.get("transcript")
-                if raw is not None and not isinstance(raw, str):
-                    raise ValueError("the transcription reply's transcript is not text")
-                transcript = raw
-                confidence = float(payload.get("confidence") or 0.0)
-            except (TypeError, ValueError):
-                transcript = None
-                evidence_status = "ILLEGIBLE"
-            # A reader that says nothing is written and then transcribes
-            # something, or says work is written and returns nothing, has
-            # contradicted itself; neither reply can verify a mark.
-            if evidence_status == "ABSENT" and (transcript or "").strip():
-                evidence_status = "ILLEGIBLE"
-            if evidence_status == "WRITTEN" and not (transcript or "").strip():
-                evidence_status = "ILLEGIBLE"
+            prompt_version = prompt_version or reading.prompt_version
+            transcript = reading.transcript
+            confidence = reading.confidence
+            evidence_status = reading.evidence_status
+            images = reading.images
 
             if evidence_status == "ILLEGIBLE":
                 comparison = transcription_compare.Comparison(
@@ -3423,7 +3941,7 @@ class AetrixPipeline(CorrectionPipeline):
                 marking_model_by_question.get(target.question_id, "")
                 or (current.primary_model or "").strip()
             )
-            answering_model = (call.response.model or "").strip()
+            answering_model = (reading.model or "").strip()
             # The identity of the model that actually answered decides whether
             # this is an independent reading: a different model is independent, a
             # marking model is only a prompt check, and an unreported model is
@@ -3445,12 +3963,14 @@ class AetrixPipeline(CorrectionPipeline):
                         detail={
                             "quotes": [item.describe() for item in evidence_checks][:20],
                             "quote_count": len(evidence_checks),
+                            "images": images,
                             "evidence_status": evidence_status,
                             "comparison": status,
                             "page_source": selection.source,
                             "pages": list(selection.page_indices),
-                            "model": call.response.model,
-                            "usage_id": str(call.usage_id) if call.usage_id else None,
+                            "model": reading.model,
+                            "usage_id": str(reading.usage_id) if reading.usage_id else None,
+                            "batch": list(reading.batch),
                         },
                     ),
                     VerificationRecord(
@@ -3460,6 +3980,7 @@ class AetrixPipeline(CorrectionPipeline):
                             "original_answer": row.student_answer,
                             "recorded": recorded,
                             "transcript": transcript,
+                            "images": images,
                             "evidence_status": evidence_status,
                             "confidence": confidence,
                             "comparison": status,
@@ -3479,12 +4000,15 @@ class AetrixPipeline(CorrectionPipeline):
                             "page_source": selection.source,
                             "page_confidence": page_confidence,
                             "pages": list(selection.page_indices),
-                            "model": call.response.model,
+                            "model": reading.model,
                             "prompt_version": prompt_version,
-                            "usage_id": str(call.usage_id) if call.usage_id else None,
+                            "usage_id": str(reading.usage_id) if reading.usage_id else None,
+                            # The other questions this request read, so a shared
+                            # reading is visible as shared in the verdict.
+                            "batch": list(reading.batch),
                             # The reply as it arrived, so the finding can be
                             # audited without the provider's logs.
-                            "raw_response": call.response.text,
+                            "raw_response": reading.raw_text,
                         },
                     )
                 ],
@@ -3616,6 +4140,11 @@ class AetrixPipeline(CorrectionPipeline):
             detail={
                 **policy.describe(),
                 "candidates": len(targets),
+                "evidence_coverage": {
+                    "budget": coverage_budget,
+                    "required": len(coverage),
+                    "already_checked": len(covered_evidence),
+                },
                 **counts,
                 "selection": {
                     target.question_id: list(target.reasons) for target in targets
@@ -3633,12 +4162,18 @@ class AetrixPipeline(CorrectionPipeline):
                     for item in ranking
                 ],
                 "page_sources": page_sources,
+                # How the readings were bought: one record per shared request, with
+                # what it returned and which questions it left out.
+                "batches": batch_log,
+                "batch_limit": batch_limit,
+                "image_cache": working.page_image_cache.describe(),
             },
         )
         session.commit()
         return {
             "enabled": True,
             "checked": len(targets),
+            "evidence_required": len(coverage),
             "disagreements": disagreements,
             **counts,
         }

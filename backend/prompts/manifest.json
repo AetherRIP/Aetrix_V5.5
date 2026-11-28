@@ -125,6 +125,14 @@
       "model_role": "review",
       "description": "Blindly transcribe one question's answer without marks or scheme, stating whether the writing is written, absent or illegible.",
       "content_hash": "8bd76c07c9049368475d649e026c199a2fb16c7b2573d100d590e659bce9653d"
+    },
+    {
+      "id": "aetrix_v5_5_transcription_batch",
+      "version": 1,
+      "path": "aetrix_v5_5_transcription_batch/v1.md",
+      "model_role": "review",
+      "description": "Blindly transcribe several questions answered on one page set, one reading per question, without marks or scheme.",
+      "content_hash": "f818550991a042c7352a20ba316ac13e88fc84b42bdd2cec446e9f771cdaf4ea"
     }
   ]
 }

@@ -77,7 +77,7 @@ def _page(page_index: int = 2) -> SimpleNamespace:
 
 
 def _serialised(run: _MarkingRun, pages: list) -> tuple[str, dict]:
-    inputs = run._transcription_inputs(("2", 5, "working", "2"), pages=pages)
+    inputs, _images = run._transcription_inputs(("2", 5, "working", "2"), pages=pages)
     payload = {
         "contents": [
             {

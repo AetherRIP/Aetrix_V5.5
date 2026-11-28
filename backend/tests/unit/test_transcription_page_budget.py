@@ -62,7 +62,7 @@ def _run() -> _MarkingRun:
 
 
 def _request_parts(pages: list[SimpleNamespace]) -> list[dict]:
-    inputs = _run()._transcription_inputs(("2", 5, "working", "2"), pages=pages)
+    inputs, _images = _run()._transcription_inputs(("2", 5, "working", "2"), pages=pages)
     payload = {
         "contents": [
             {"role": "user", "parts": [GeminiProvider._part(item) for item in inputs]}

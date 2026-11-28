@@ -820,6 +820,14 @@ class MarkingSettings(BaseModel):
     #: encoding.  The provider's inline request ceiling is around 20 MB encoded,
     #: so the raw ceiling is deliberately well below it.
     transcription_max_image_bytes: int = Field(default=8_388_608, ge=1_048_576)
+    #: How many questions one blind reading request may carry, when they were all
+    #: answered on the same pages.  ``1`` is the per-question request this engine
+    #: has always made; a larger value shares one request between questions that
+    #: read the same page set, which removes the repeated page image and the
+    #: repeated instructions without changing what any question is asked.  A
+    #: question the shared reply does not cover is bought its own request, so
+    #: batching can never make one question's outcome depend on another's.
+    transcription_batch_max_questions: int = Field(default=1, ge=1, le=8)
     #: Whether a mark that no evidence check has examined sends its question to a
     #: person.  On by default, and the reason is a real paper: a full-marks award
     #: for an answer that was never written was presented as a finished result
@@ -830,6 +838,16 @@ class MarkingSettings(BaseModel):
     #: An operator who turns this off is choosing to present unverified awards;
     #: the paper's verification state still records that they were unverified.
     require_evidence_for_award: bool = True
+    #: How many awarded questions one paper may have their quotations checked
+    #: against the script for.  The check is not a sample: it is the reading that
+    #: grounds an award, one request per awarded question, and it is what makes
+    #: ``require_evidence_for_award`` achievable on a paper larger than a handful
+    #: of questions.  It is separate from ``transcription_max_questions`` on
+    #: purpose: that one bounds the extra *risk* readings a review mode buys,
+    #: while this one bounds the readings the award promise itself requires.  An
+    #: award beyond the budget stays unverified and reaches a person; it is never
+    #: presented as checked.
+    evidence_check_max_questions: int = Field(default=60, ge=0, le=200)
 
 
 class WorkerSettings(BaseModel):
