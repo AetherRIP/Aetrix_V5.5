@@ -86,6 +86,7 @@ from .. import (
     criterion_identity,
     evidence,
     evidence_check,
+    evidence_support,
     page_coverage,
     page_images,
     provenance,
@@ -430,6 +431,80 @@ def _with_concern(
     ]
     concerns.append({"code": code, "message": message, "severity": severity})
     row.scheme_concerns = concerns
+
+
+def _evidence_failure(
+    assessment: evidence_support.EvidenceAssessment,
+) -> tuple[str, str, str]:
+    """``(concern code, counter key, message)`` for a failed evidence layer.
+
+    The three failures are not interchangeable.  Unsupported evidence means the
+    quoted mathematics contradicts the scheme's own answer, which is a wrong
+    mark; a quotation belonging to another question means the page mapping or the
+    extraction is wrong; a quotation that is simply absent means the award cites
+    text the script does not contain.
+    """
+
+    layer = assessment.failed_layer
+    if layer == evidence_support.LAYER_ATTRIBUTION:
+        return (
+            "EVIDENCE_WRONG_QUESTION",
+            "evidence_wrong_question",
+            (
+                "A quotation this question awarded marks against is written for a "
+                "different question on the same page, so the award is attributed to "
+                "the wrong answer. The award was not changed; a person must confirm "
+                "which question the evidence belongs to."
+            ),
+        )
+    if layer == evidence_support.LAYER_SUPPORT:
+        return (
+            "EVIDENCE_UNSUPPORTED",
+            "evidence_unsupported",
+            (
+                "A quotation the award rests on states mathematics that contradicts "
+                "the answer the scheme prints for that mark point, so the quotation "
+                "exists but does not support the mark. The award was not changed; a "
+                "person must confirm the mark."
+            ),
+        )
+    return (
+        "EVIDENCE_NOT_FOUND",
+        "evidence_failures",
+        (
+            "At least one quotation this question awarded marks against was not "
+            "found in the independent reading of its page. The award was not "
+            "changed; a person must confirm the evidence or the mark."
+        ),
+    )
+
+
+def _evidence_unverified_reason(
+    assessment: evidence_support.EvidenceAssessment,
+) -> str:
+    """Why an unverifiable evidence verdict could not be decided."""
+
+    layer = assessment.unverifiable_layer
+    if layer == evidence_support.LAYER_EXISTENCE:
+        reasons = {
+            item.reason
+            for item in assessment.layers
+            if item.layer == evidence_support.LAYER_EXISTENCE
+        }
+        if evidence_support.REASON_CONTESTED_READING in reasons:
+            return (
+                "The two readings of the page disagree, so the quotation can be "
+                "neither confirmed nor excluded from them."
+            )
+        return "The reading of the page could not be used to locate the quotation."
+    if layer == evidence_support.LAYER_SUPPORT:
+        return (
+            "The quotation could not be read as mathematics, so it could not be "
+            "compared with the scheme's answer."
+        )
+    if layer == evidence_support.LAYER_ATTRIBUTION:
+        return "The quotation could not be attributed to a question."
+    return "The evidence could not be decided."
 
 
 def _transcription_concern(
@@ -3633,7 +3708,43 @@ class AetrixPipeline(CorrectionPipeline):
         # risk evidence: a bare number quoted as the final answer of a zero, or a
         # long signed sum with no bracket, is where a misread hides.
         quotes: dict[str, list[str]] = {}
+        # The same quotations with the mark point each one was awarded against,
+        # so the support layer can compare a final answer with the scheme's own
+        # answer instead of with another mark's.  A quotation stored before the
+        # link existed stays unlinked, which the support layer reports rather
+        # than guessing.
+        quote_pairs: dict[str, list[tuple[str, str | None]]] = {}
+        criteria_by_id: dict[Any, Any] = {
+            criterion.id: criterion
+            for criteria in working.criteria_by_question.values()
+            for criterion in criteria
+        }
+        expected_by_question: dict[str, dict[str, str]] = {
+            question_id: {
+                str(criterion.code): str(criterion.expected_answer).strip()
+                for criterion in criteria
+                if (getattr(criterion, "expected_answer", "") or "").strip()
+            }
+            for question_id, criteria in working.criteria_by_question.items()
+        }
         row_ids = [row.id for row in rows]
+        # Only the quotations an **award** rests on are evidence for the award.
+        # The marking pass also quotes the script when it withholds a mark, and
+        # those quotations are why it withheld: failing a question because a
+        # withheld mark's quotation does not match the scheme (or the reader)
+        # was one of the two causes of the false failures this change removes.
+        awarded_criteria: dict[Any, set[Any]] = {}
+        if row_ids:
+            for result in session.scalars(
+                select(CriterionResult).where(
+                    CriterionResult.question_result_id.in_(row_ids),
+                    CriterionResult.awarded.is_(True),
+                )
+            ):
+                if result.criterion_id is not None:
+                    awarded_criteria.setdefault(result.question_result_id, set()).add(
+                        result.criterion_id
+                    )
         if row_ids:
             for stored in session.scalars(
                 select(MarkingEvidence).where(
@@ -3646,6 +3757,26 @@ class AetrixPipeline(CorrectionPipeline):
                 )
                 if owner is not None and (stored.quote or "").strip():
                     quotes.setdefault(owner.question_id, []).append(stored.quote or "")
+                    if stored.criterion_id is not None and stored.criterion_id not in (
+                        awarded_criteria.get(stored.question_result_id) or set()
+                    ):
+                        continue
+                    criterion = criteria_by_id.get(stored.criterion_id)
+                    quote_pairs.setdefault(owner.question_id, []).append(
+                        (
+                            stored.quote or "",
+                            str(criterion.code) if criterion is not None else None,
+                        )
+                    )
+        # What each question's marking pass claims to have read, so a quotation
+        # can be recognised as a neighbouring question's answer rather than this
+        # one's evidence.
+        recorded_by_question = {
+            row.question_id: transcription.recorded_readings(
+                row.student_answer, quotes.get(row.question_id, ())
+            )
+            for row in rows
+        }
         # One ranking, so the questions that are selected and the ones that are
         # not are ordered by the same evidence and the run can report both.
         ranking = transcription.rank_transcription_targets(
@@ -3683,6 +3814,15 @@ class AetrixPipeline(CorrectionPipeline):
             "unverified_award": 0,
             "evidence_failures": 0,
             "evidence_unverified": 0,
+            # Which layer of the evidence contract failed, so a run's summary
+            # distinguishes a misread from a misattributed page from a wrong mark.
+            "evidence_wrong_question": 0,
+            "evidence_unsupported": 0,
+            # Zeros the independent reading contradicts, and zeros it may
+            # contradict: an answer present but not awarded is a different
+            # defect from an answer absent.
+            "answers_missed": 0,
+            "answers_maybe_missed": 0,
             # How the readings were bought: shared requests, the questions they
             # carried, and questions the reply left out and had to be bought
             # again on their own.
@@ -3927,15 +4067,42 @@ class AetrixPipeline(CorrectionPipeline):
             else:
                 comparison = transcription_compare.compare_readings(recorded, transcript)
             status = comparison.status
-            # The quotation is checked against the reading that was taken
-            # without the scheme or the award.  This costs no extra request and
-            # answers exactly one question: is the quoted text in the script?
+            # Four separate questions, so a verdict can say which one failed:
+            # does the text exist, does it belong to this question, does it
+            # assert the scheme's answer, and — separately, elsewhere — does the
+            # work earn the criterion.  This costs no extra request: the reading
+            # was taken without the scheme or the award, and a reading that
+            # *disagrees* with the marking pass cannot establish absence.
+            others = tuple(
+                text
+                for other_id, texts in recorded_by_question.items()
+                if other_id != target.question_id
+                for text in texts
+            )
+            assessment = evidence_support.assess_question(
+                quote_pairs.get(target.question_id, ()),
+                transcript=transcript,
+                reading_status=status,
+                evidence_status=evidence_status,
+                other_question_texts=others,
+                expected_answers=expected_by_question.get(target.question_id, {}),
+            )
+            evidence_verdict = assessment.status
             evidence_checks = evidence_check.check_quotes(
                 quotes.get(target.question_id, ()),
                 transcript,
                 evidence_status=evidence_status,
             )
-            evidence_verdict = evidence_check.verdict(evidence_checks)
+            # The mirror of a false pass: an independent reading can show the
+            # answer while the marking pass awarded nothing for it.  A zero is
+            # then not evidence that nothing was written.
+            missed_answer = evidence_support.missing_final_answer(
+                transcript,
+                expected_answers=tuple(
+                    expected_by_question.get(target.question_id, {}).values()
+                ),
+                awarded=int(row.awarded_marks or 0),
+            )
             page_confidence = transcription.page_confidence(selection.source)
             marking_model = (
                 marking_model_by_question.get(target.question_id, "")
@@ -3963,6 +4130,13 @@ class AetrixPipeline(CorrectionPipeline):
                         detail={
                             "quotes": [item.describe() for item in evidence_checks][:20],
                             "quote_count": len(evidence_checks),
+                            "layers": [layer.describe() for layer in assessment.layers][
+                                :30
+                            ],
+                            "failed_layer": assessment.failed_layer,
+                            "unverifiable_layer": assessment.unverifiable_layer,
+                            "criterion_codes": list(assessment.codes),
+                            "missed_answer": missed_answer.describe(),
                             "images": images,
                             "evidence_status": evidence_status,
                             "comparison": status,
@@ -4085,25 +4259,21 @@ class AetrixPipeline(CorrectionPipeline):
                 row.review_required = True
                 row.status = status_for(ProcessingState.NEEDS_REVIEW)
                 row.processing_state = ProcessingState.NEEDS_REVIEW.value
-            if evidence_verdict == evidence_check.STATUS_FAIL:
-                # The award cites text the independent reading of that page does
-                # not contain.  That is a contradiction, not a style difference.
+            if evidence_verdict == evidence_support.STATUS_FAIL:
+                # The award rests on support that is not there, or is another
+                # question's, or states mathematics the scheme contradicts.
+                # Whichever layer failed is named, because they need different
+                # corrections: a misread, a misattributed page, or a wrong mark.
                 counts["evidence_failures"] += 1
+                code, layer_counts, message = _evidence_failure(assessment)
+                counts[layer_counts] += 1
                 _with_concern(
-                    row,
-                    code="EVIDENCE_NOT_FOUND",
-                    severity=SEVERITY_DEFINITE,
-                    message=(
-                        "At least one quotation this question awarded marks against "
-                        "was not found in the independent reading of its page. The "
-                        "award was not changed; a person must confirm the evidence or "
-                        "the mark."
-                    ),
+                    row, code=code, severity=SEVERITY_DEFINITE, message=message
                 )
                 row.review_required = True
                 row.status = status_for(ProcessingState.NEEDS_REVIEW)
                 row.processing_state = ProcessingState.NEEDS_REVIEW.value
-            elif evidence_verdict == evidence_check.STATUS_UNVERIFIABLE and awarded:
+            elif evidence_verdict == evidence_support.STATUS_UNVERIFIABLE and awarded:
                 counts["evidence_unverified"] += 1
                 _with_concern(
                     row,
@@ -4111,7 +4281,42 @@ class AetrixPipeline(CorrectionPipeline):
                     severity=SEVERITY_POSSIBLE,
                     message=(
                         "The evidence behind this award could not be checked against "
-                        "an independent reading, so the quotation is unverified."
+                        "an independent reading, so the quotation is unverified. "
+                        f"{_evidence_unverified_reason(assessment)}"
+                    ),
+                )
+                row.review_required = True
+                row.status = status_for(ProcessingState.NEEDS_REVIEW)
+                row.processing_state = ProcessingState.NEEDS_REVIEW.value
+            if missed_answer.status == evidence_support.FAILED:
+                # The independent reading contains the scheme's answer and the
+                # marking pass awarded nothing for it.  Presenting that as a
+                # confident zero would hide an extraction that missed the answer.
+                counts["answers_missed"] += 1
+                _with_concern(
+                    row,
+                    code="ANSWER_NOT_AWARDED",
+                    severity=SEVERITY_DEFINITE,
+                    message=(
+                        "The independent reading contains the answer the scheme "
+                        "prints, but no mark was awarded for it. The award was not "
+                        "changed; a person must decide whether the answer is on the "
+                        "script and whether the mark is due."
+                    ),
+                )
+                row.review_required = True
+                row.status = status_for(ProcessingState.NEEDS_REVIEW)
+                row.processing_state = ProcessingState.NEEDS_REVIEW.value
+            elif missed_answer.reason == "EXPECTED_ANSWER_MAY_BE_PRESENT":
+                counts["answers_maybe_missed"] += 1
+                _with_concern(
+                    row,
+                    code="ANSWER_MAY_BE_MISSED",
+                    severity=SEVERITY_POSSIBLE,
+                    message=(
+                        "The independent reading shows part of the answer the scheme "
+                        "prints while no mark was awarded, which can mean the "
+                        "extraction missed the answer rather than that it is absent."
                     ),
                 )
                 row.review_required = True
