@@ -972,13 +972,23 @@ test.describe('verification UI', () => {
   })
 
   /**
-   * The public artifact is compiled without an engine origin, so the preview
-   * screen must present the absent endpoint itself rather than a failed fetch.
-   * It also must not probe the endpoint it has just said does not exist.
+   * The two configurations are explicit, because they are two builds.
+   *
+   * ``PREVIEW_ENDPOINT=on`` selects the run whose build declares
+   * ``VITE_PREVIEW_ENDPOINT=true`` and therefore has an engine that serves the
+   * preview reads.  Without it — the deployed configuration — the screen must
+   * present the absent endpoint itself rather than a failed fetch, and must not
+   * probe the endpoint it has just said does not exist.
    */
+  const PREVIEW_ENDPOINT_DEPLOYED = process.env.PREVIEW_ENDPOINT === 'on'
+
   test('the correction preview states its endpoint is not deployed and calls no API', async ({
     page,
   }) => {
+    test.skip(
+      PREVIEW_ENDPOINT_DEPLOYED,
+      'this run points at a build whose engine serves the preview reads',
+    )
     const calls: string[] = []
     page.on('request', (request) => {
       const path = new URL(request.url()).pathname
@@ -999,13 +1009,20 @@ test.describe('verification UI', () => {
     await expect(
       page.getByText(/does not serve GET \/api\/v1\/submissions\/\{id\}\/preview/),
     ).toBeVisible()
-    // Nothing was asked of a capability this screen says is not there.
-    expect(calls).toEqual([])
+    // Nothing was asked of the capability this screen says is not there.  The
+    // shell's own reads (session, messaging) are not this screen's requests, so
+    // the contract is asserted on the preview reads themselves.
+    expect(calls.filter((path) => path.includes('/preview'))).toEqual([])
+    expect(calls.filter((path) => path.includes('/documents/'))).toEqual([])
 
     await page.screenshot({ path: `${SHOTS}/12-preview-endpoint-not-deployed.png` })
   })
 
   test('the correction preview labels each stored verification record', async ({ page }) => {
+    test.skip(
+      !PREVIEW_ENDPOINT_DEPLOYED,
+      'needs a build whose engine serves the preview reads (PREVIEW_ENDPOINT=on)',
+    )
     await openPreview(page)
 
     // A question that needs review is selected first, so open the verified one.

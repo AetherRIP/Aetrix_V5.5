@@ -6,6 +6,7 @@ import { PageCanvas } from '../components/preview/PageCanvas'
 import { Icon } from '../components/ui/Icons'
 import { useEngineSession } from '../lib/api/session'
 import { useResource } from '../lib/api/useResource'
+import { isApiConfigured } from '../lib/env'
 import {
   PREVIEW_ENDPOINT_DEPLOYED,
   PREVIEW_ENDPOINT_NOT_DEPLOYED_REASON,
@@ -181,9 +182,15 @@ function scoreLabel(student: PreviewStudent): string {
 function CorrectionPreviewPage() {
   const { submissionId } = Route.useParams()
   const session = useEngineSession()
+  // One contract: this screen asks for the preview only when the build declares
+  // the engine serves it.  When it does not, no request is made at all — probing
+  // a route the screen has already declared absent is a failure reported as a
+  // missing feature, which is what the two configurations used to disagree
+  // about.  The panel below then says which capability is missing and why.
+  const previewAvailable = PREVIEW_ENDPOINT_DEPLOYED && isApiConfigured
   const [state] = useResource<CorrectionPreview>(
     submissionId,
-    session.token
+    session.token && previewAvailable
       ? (signal) => previewService.get(submissionId, { token: session.token, signal })
       : null,
   )

@@ -25,6 +25,15 @@ export const env = {
   supabaseUrl: read('VITE_SUPABASE_URL'),
   supabaseAnonKey: read('VITE_SUPABASE_ANON_KEY'),
   apiBaseUrl: read('VITE_AETRIX_API_URL'),
+  /**
+   * Whether the engine this build points at serves the correction-preview reads.
+   *
+   * A build-time fact, for the same reason the engine origin is one: a screen
+   * must not ask for a route the engine it was built for does not have. The
+   * absent case is the default, so forgetting the variable under-claims rather
+   * than probing.
+   */
+  previewEndpoint: read('VITE_PREVIEW_ENDPOINT').toLowerCase() === 'true',
 } as const
 
 /** Authentication can only run when both the project URL and browser key exist. */

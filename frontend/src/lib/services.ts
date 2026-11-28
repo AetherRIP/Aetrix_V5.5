@@ -10,6 +10,7 @@ import {
   type ApiResult,
   type RequestOptions,
 } from './api/client'
+import { env } from './env'
 import type {
   Assignment,
   AuditEventPage,
@@ -447,17 +448,17 @@ export const submissionService = {
 }
 
 /**
- * Whether the engine this revision ships actually serves the correction-preview
+ * Whether the engine this build points at actually serves the correction-preview
  * reads below.
  *
- * It does not: `backend/app/api/v1/results.py` has no
- * `/submissions/{id}/preview` route, `documents.py` has no `/documents/{id}/pages/{i}`
- * route, and `services/preview.py` + `schemas/preview.py` do not exist on `main`.
- * The screen therefore says so plainly instead of reporting a generic engine
- * failure. Flip this to `true` in the same change that ships the endpoint, and
- * delete this note.
+ * It is a build-time declaration (`VITE_PREVIEW_ENDPOINT=true`), not a guess and
+ * not a probe. The engine on `main` has no `/submissions/{id}/preview` route and
+ * no `/documents/{id}/pages/{i}` route, so every deployed build leaves the
+ * variable unset and the screen says so plainly instead of requesting a
+ * capability it has just declared absent. Set the variable in the same change
+ * that ships the endpoint.
  */
-export const PREVIEW_ENDPOINT_DEPLOYED = false
+export const PREVIEW_ENDPOINT_DEPLOYED = env.previewEndpoint
 
 /**
  * The correction preview's two reads.
