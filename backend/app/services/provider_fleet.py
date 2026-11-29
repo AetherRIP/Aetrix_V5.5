@@ -81,7 +81,11 @@ MAX_LABEL_LENGTH = 120
 #: four tokens thinking, returned MAX_TOKENS and no content, and every valid key
 #: looked broken.
 VALIDATION_MAX_OUTPUT_TOKENS = 64
-VALIDATION_TIMEOUT_SECONDS = 15
+#: A probe is one short answer, but a reasoning model still thinks before it
+#: answers.  Fifteen seconds reported a working model as a failure; a minute
+#: separates "slow" from "unreachable" without holding an operator for minutes.
+VALIDATION_TIMEOUT_SECONDS = 60
+VALIDATION_MAX_TIMEOUT_SECONDS = 60
 VALIDATION_PROMPT = "Reply with the single word: ok"
 
 
@@ -507,12 +511,32 @@ def validate_credential(
 
         target_model = selected_model(session, settings, "primary")
     usage = UsageRepository(session)
+    # The probe must send the request production sends.  A model that takes a
+    # thinking *level* (Gemini 4 Hydrogen) answers 400 to the deployment's
+    # budget-shaped block, so validating it with that shape would prove a request
+    # Aetrix never actually makes — and would teach the adapter to strip the
+    # block for the model for the rest of the process's life.
+    entry = next(
+        (
+            item
+            for item in (settings.provider.model_chains.get("primary") or [])
+            if item.model == target_model
+        ),
+        None,
+    )
     request = LLMRequest(
         model=target_model,
         prompt=VALIDATION_PROMPT,
         temperature=0.0,
         max_output_tokens=VALIDATION_MAX_OUTPUT_TOKENS,
-        timeout_seconds=VALIDATION_TIMEOUT_SECONDS,
+        timeout_seconds=max(
+            VALIDATION_TIMEOUT_SECONDS,
+            min(entry.timeout_seconds or 0.0, VALIDATION_MAX_TIMEOUT_SECONDS)
+            if entry
+            else 0.0,
+        ),
+        omit_thinking_config=bool(entry and entry.thinking_config_unsupported),
+        thinking_level=entry.thinking_level if entry else None,
     )
     now = utcnow()
     base: dict[str, Any] = {
