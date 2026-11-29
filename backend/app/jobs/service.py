@@ -24,6 +24,7 @@ from ..audit.service import AuditService
 from ..core.config import Settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import content_hash, utcnow
+from ..core.marking_policy import marking_group
 from ..core.security import Principal, ensure_exam_manager, ensure_reviewer
 from ..correction.guard import RESULT_SOURCE_REFUSED
 from ..db.models import (
@@ -45,6 +46,7 @@ from ..schemas.api import (
     JobDetailRead,
     JobDocumentRead,
     JobEventRead,
+    JobModelAttemptRead,
     JobProviderCallRead,
     JobRead,
     JobReviewDecisionRead,
@@ -274,6 +276,7 @@ class JobService:
             else []
         )
         usage = self.jobs.latest_provider_usage(principal.tenant_id, job.id)
+        attempts = self.jobs.model_attempts(principal.tenant_id, job.id)
         decisions = self.jobs.review_decisions(principal.tenant_id, job.id)
         base = JobRead.model_validate(job)
         return JobDetailRead(
@@ -287,6 +290,35 @@ class JobService:
                 JobReviewDecisionRead.model_validate(decision) for decision in decisions
             ],
             review_reasons=self._review_reasons(events),
+            model_attempts=[
+                JobModelAttemptRead(
+                    model=row.model,
+                    # The tier is derived from the verified registry, so an
+                    # attempt can never be attributed to the wrong one.
+                    group=marking_group(row.model) or "UNKNOWN",
+                    # A masked pool reference: enough to reconcile the attempt
+                    # against the fleet, never the key or its project.
+                    credential_ref=(
+                        str(row.credential_id)[:8] if row.credential_id else None
+                    ),
+                    role=row.model_role,
+                    chain_position=row.model_chain_position,
+                    attempt_index=row.attempt_index,
+                    success=row.success,
+                    routing_decision=row.routing_decision,
+                    error_category=row.error_category,
+                    provider_code=row.provider_code,
+                    http_status=row.http_status,
+                    latency_ms=row.latency_ms,
+                    input_tokens=row.input_tokens,
+                    output_tokens=row.output_tokens,
+                    cost_usd=(
+                        float(row.cost_usd) if row.cost_usd is not None else None
+                    ),
+                    created_at=row.created_at,
+                )
+                for row in attempts
+            ],
         )
 
     @staticmethod

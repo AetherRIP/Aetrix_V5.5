@@ -1,11 +1,11 @@
-"""The three-model monitoring allowlist, and the accounting it must not distort.
+"""The five-model monitoring allowlist, and the accounting it must not distort.
 
-Monitoring is a reporting view.  It must show exactly three models everywhere it
-is rendered, it must not delete or rewrite a retired model's history, and it must
-not change what any model is permitted to execute.  These tests cover the
-allowlist itself, the two query filters that consume it (per-tenant summary and
-the fleet screen's model list), and the daily gate that keeps an outage from
-being counted as spent allowance.
+Monitoring is a reporting view.  It must show exactly the five marking-route
+models everywhere it is rendered, it must not delete or rewrite a retired
+model's history, and it must not change what any model is permitted to execute.
+These tests cover the allowlist itself, the two query filters that consume it
+(per-tenant summary and the fleet screen's model list), and the daily gate that
+keeps an outage from being counted as spent allowance.
 """
 
 from __future__ import annotations
@@ -30,17 +30,25 @@ from app.services.provider_calls import CredentialPool
 from app.services.provider_fleet import _models
 from app.services.quota import QuotaEstimator
 
-FLASH = PRODUCTION_MARKING_MODEL
+HYDROGEN = PRODUCTION_MARKING_MODEL
+FLASH_38 = "gemini-3.8-flash"
+FLASH_36 = "gemini-3.6-flash"
 FLASH_LITE_35 = "gemini-3.5-flash-lite"
 FLASH_LITE_31 = "gemini-3.1-flash-lite"
-OUTSIDE = ("gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-2.0-flash")
+ROUTE = (HYDROGEN, FLASH_38, FLASH_36, FLASH_LITE_35, FLASH_LITE_31)
+OUTSIDE = (
+    "gemini-2.5-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-2.0-flash",
+    "gemini-3-flash-preview",
+)
 
 
 # -- the allowlist -----------------------------------------------------------
 
 
-def test_the_allowlist_is_exactly_the_three_designated_models() -> None:
-    assert MONITORED_MODELS == (FLASH, FLASH_LITE_35, FLASH_LITE_31)
+def test_the_allowlist_is_exactly_the_five_route_models() -> None:
+    assert MONITORED_MODELS == ROUTE
 
 
 def test_models_outside_the_allowlist_are_not_monitored() -> None:
@@ -51,9 +59,9 @@ def test_models_outside_the_allowlist_are_not_monitored() -> None:
 
 
 def test_filtering_is_deduplicated_and_in_display_order() -> None:
-    listed = [FLASH_LITE_31, OUTSIDE[0], FLASH, FLASH_LITE_31, FLASH_LITE_35]
+    listed = [FLASH_LITE_31, OUTSIDE[0], HYDROGEN, FLASH_LITE_31, FLASH_LITE_35]
 
-    assert filter_monitored(listed) == [FLASH, FLASH_LITE_35, FLASH_LITE_31]
+    assert filter_monitored(listed) == [HYDROGEN, FLASH_LITE_35, FLASH_LITE_31]
     assert excluded_count(listed) == 1
 
 
@@ -63,19 +71,26 @@ def test_the_allowlist_does_not_erase_a_registered_record() -> None:
     ids = {record.api_model_id for record in MODEL_RECORDS if record.api_model_id}
     assert "gemini-2.0-flash" in ids
     assert OUTSIDE[2] in ids
-    assert len(MODEL_RECORDS) == 42
+    assert len(MODEL_RECORDS) == 43
 
 
 def test_monitoring_membership_grants_no_execution_permission() -> None:
-    """Appearing in the three-model view is not a permission."""
+    """Appearing in the five-model view is not a permission.
 
-    for lite in (FLASH_LITE_35, FLASH_LITE_31):
-        assert is_monitored_model(lite)
-        assert permission_for(lite, AICapability.MARKING) is PermissionStatus.DISABLED
+    All five route models may mark, but that is the permission table's decision,
+    not the monitoring list's; and a model outside the view is refused because
+    the permission table refuses it, not because it is unwatched.
+    """
 
-    # And a model outside the view is not thereby disabled for marking; the
-    # permission table answers that, not the monitoring list.
-    assert permission_for(FLASH, AICapability.MARKING) is PermissionStatus.ENABLED
+    for model in ROUTE:
+        assert is_monitored_model(model)
+        assert permission_for(model, AICapability.MARKING) is PermissionStatus.ENABLED
+
+    assert not is_monitored_model("gemini-2.5-flash")
+    assert (
+        permission_for("gemini-2.5-flash", AICapability.MARKING)
+        is PermissionStatus.DISABLED
+    )
 
 
 # -- the fleet screen's model list -----------------------------------------
@@ -121,7 +136,7 @@ class _SummarySession:
 
 def test_the_tenant_summary_excludes_unmonitored_models_but_reports_them() -> None:
     rows = [
-        (FLASH, 4, 400, 200, 0, 0),
+        (HYDROGEN, 4, 400, 200, 0, 0),
         (FLASH_LITE_31, 2, 100, 50, 0, 0),
         ("gemini-2.5-flash", 3, 90, 30, 0, 0),
     ]
@@ -129,7 +144,7 @@ def test_the_tenant_summary_excludes_unmonitored_models_but_reports_them() -> No
 
     summary = UsageRepository(session).summary(uuid.uuid4())  # type: ignore[arg-type]
 
-    assert summary["by_model"] == {FLASH: 4, FLASH_LITE_31: 2}
+    assert summary["by_model"] == {HYDROGEN: 4, FLASH_LITE_31: 2}
     assert summary["excluded_requests"] == 3
     # The totals are the ledger's real numbers, not the filtered view's.
     assert summary["requests"] == 9
@@ -177,11 +192,11 @@ def test_the_minute_window_counts_unconfirmed_requests_and_the_day_does_not() ->
 
     pool = _pool()
 
-    assert pool._within_quota(uuid.uuid4(), FLASH) is True
+    assert pool._within_quota(uuid.uuid4(), HYDROGEN) is True
 
     flags = [call["include_unconfirmed"] for call in pool.reservations.calls]
     assert flags == [True, False]
-    assert all(call["model"] == FLASH for call in pool.reservations.calls)
+    assert all(call["model"] == HYDROGEN for call in pool.reservations.calls)
 
 
 def test_a_model_with_no_configured_allowance_is_refused() -> None:
@@ -198,7 +213,7 @@ def test_a_model_with_no_configured_allowance_is_refused() -> None:
 def test_a_configured_allowance_is_usable() -> None:
     pool = _pool()
 
-    assert pool.allowance_problem(FLASH) is None
+    assert pool.allowance_problem(HYDROGEN) is None
 
 
 def test_an_unconfigured_model_reports_unknown_rather_than_a_platform_default() -> None:
@@ -210,7 +225,7 @@ def test_an_unconfigured_model_reports_unknown_rather_than_a_platform_default() 
     assert limits.requests_per_day is None
     assert limits.tokens_per_minute is None
 
-    configured = estimator.limits_for(FLASH)
+    configured = estimator.limits_for(HYDROGEN)
     assert configured.requests_per_day is not None
 
 
@@ -239,7 +254,7 @@ class _FakeUsageRepository:
         _FakeUsageRepository.seen["models"] = models
         return [
             {
-                "model": FLASH,
+                "model": HYDROGEN,
                 "requests": 3,
                 "input_tokens": 30,
                 "output_tokens": 10,
@@ -283,16 +298,16 @@ def test_the_usage_endpoint_requests_only_the_monitored_models(
     )
 
     assert _FakeUsageRepository.seen["models"] == MONITORED_MODELS
-    assert [row.model for row in report.by_model] == [FLASH]
+    assert [row.model for row in report.by_model] == [HYDROGEN]
     assert report.excluded_requests == 7
 
 
-def test_the_catalogue_endpoint_shows_three_models_and_says_what_it_hid(
+def test_the_catalogue_endpoint_shows_five_models_and_says_what_it_hid(
     monkeypatch,
 ) -> None:
     import app.api.v1.admin_providers as admin_providers
 
-    listed = [FLASH, FLASH_LITE_35, FLASH_LITE_31, "gemini-2.5-flash", "gemini-3.8-flash"]
+    listed = [*ROUTE, "gemini-2.5-flash", "gemini-3.1-pro-preview"]
 
     def fake_catalogue(session, settings, *, refresh=False):
         return {
@@ -325,9 +340,12 @@ def test_the_catalogue_endpoint_shows_three_models_and_says_what_it_hid(
             "selections": {},
             "selection_sources": {},
             "marking_policy": {
-                "marking_model": FLASH,
-                "disabled_models": [FLASH_LITE_35, FLASH_LITE_31],
-                "primary_chain": [FLASH],
+                "marking_model": HYDROGEN,
+                "assignable_models": [HYDROGEN, FLASH_38, FLASH_36],
+                "primary_models": [HYDROGEN, FLASH_38, FLASH_36],
+                "secondary_models": [FLASH_LITE_35, FLASH_LITE_31],
+                "primary_chain": list(ROUTE),
+                "route": list(ROUTE),
                 "enforced": True,
                 "note": "",
             },

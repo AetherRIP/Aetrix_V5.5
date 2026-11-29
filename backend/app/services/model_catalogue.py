@@ -31,11 +31,13 @@ from ..core.config import Settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.marking_policy import (
-    DISABLED_MARKING_MODELS,
+    MARKING_MODELS,
+    PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
-    is_disabled_marking_model,
-    marking_model_problem,
+    SECONDARY_MARKING_MODELS,
+    assignment_problem,
 )
+from ..core.model_permissions import capability_for_role, permission_problem
 from ..core.security import SecretBox
 from ..db.models import ProviderCredential, ProviderModelSelection
 from ..providers.errors import (
@@ -350,18 +352,21 @@ def selected_model(session: Session, settings: Settings, role: str) -> str:
 
     model, source = effective_selection(session, settings, role)
     if role == "primary":
-        problem = marking_model_problem(model)
+        # A saved primary selection is an assignment.  A secondary model is
+        # refused here even though it may answer a fallback: the assignment is
+        # what the job records, and it must name a model the architecture chose.
+        problem = assignment_problem(model)
         if problem is not None:
             raise AppError(
                 ErrorCode.CONFIGURATION_ERROR,
                 f"The primary model cannot mark a paper. {problem} Nothing was "
-                "marked and no fallback model was tried.",
+                "marked.",
                 details={
                     "role": role,
                     "model": model,
                     "source": source,
                     "production_marking_model": PRODUCTION_MARKING_MODEL,
-                    "disabled_models": sorted(DISABLED_MARKING_MODELS),
+                    "assignable_models": list(PRIMARY_MARKING_MODELS),
                 },
             )
     return model
@@ -373,14 +378,21 @@ def marking_policy_report(settings: Settings) -> dict[str, Any]:
     primary = settings.provider.model_chains.get("primary") or []
     return {
         "marking_model": PRODUCTION_MARKING_MODEL,
-        "disabled_models": sorted(DISABLED_MARKING_MODELS),
+        "assignable_models": list(PRIMARY_MARKING_MODELS),
+        "primary_models": list(PRIMARY_MARKING_MODELS),
+        "secondary_models": list(SECONDARY_MARKING_MODELS),
         "primary_chain": [entry.model for entry in primary if entry.enabled],
+        "route": list(MARKING_MODELS),
         "enforced": True,
         "note": (
-            f"{PRODUCTION_MARKING_MODEL} is the only model a production "
-            "correction job may mark with. The disabled Lite models cannot be "
-            "selected and are never reached as a fallback. Prices and historical "
-            "usage for them are retained."
+            "A paper is assigned to one of the primary models "
+            f"({', '.join(PRIMARY_MARKING_MODELS)}) and the correction worker "
+            "walks the route in order when a model cannot produce a usable "
+            "response: "
+            f"{', '.join(MARKING_MODELS)}. The secondary tier "
+            f"({', '.join(SECONDARY_MARKING_MODELS)}) is a last resort, never an "
+            "assignment. A reply that the engine's evidence or mathematical "
+            "checks reject is not re-asked of another model."
         ),
     }
 
@@ -499,16 +511,16 @@ def set_selection(
     # The policy is checked before discovery, so the operator gets the policy
     # answer even when no credential can currently list models.
     if role == "primary":
-        problem = marking_model_problem(model)
+        problem = assignment_problem(model)
         if problem is not None:
             raise AppError(ErrorCode.CONFLICT, problem)
-    elif is_disabled_marking_model(model):
-        raise AppError(
-            ErrorCode.CONFLICT,
-            f"'{model}' is a disabled lightweight model and cannot be selected "
-            f"for a production role. {PRODUCTION_MARKING_MODEL} is the marking "
-            "model.",
-        )
+    else:
+        # A non-marking role is judged by the permission for its capability: the
+        # checkers are deliberately a different model from the marking route's
+        # primaries, and a model the policy does not permit cannot be saved.
+        problem = permission_problem(model, capability_for_role(role))
+        if problem is not None:
+            raise AppError(ErrorCode.CONFLICT, problem)
 
     catalogue = discover_catalogue(session, settings)
     if not catalogue["models"]:

@@ -26,8 +26,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ..correction.transcription import TRANSCRIPTION_REQUEST_MAX_PAGES
 from .marking_policy import (
+    MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
+    assignment_problem,
     marking_model_problem,
 )
 from .model_permissions import (
@@ -324,23 +326,29 @@ MODEL_CHAIN_ROLES = ("primary", "review", "lightweight")
 def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
     """The production chains.
 
-    ``primary`` is the marking chain and it has exactly one entry: the model
-    Math Checker V5 marks with.  A second entry would be an automatic fallback
-    to another marking model, which this build refuses.  When the model cannot
-    be used the job is parked with a provider error and no mark is invented.
+    ``primary`` is the marking route, in the owner's declared order: the three
+    primary models, then the two secondary models as the last resort.  A paper is
+    assigned to one primary; the rest of the route is walked only when a model
+    cannot produce a usable response for a recoverable *provider* reason (a
+    timeout, a 5xx, an empty or truncated reply, output that will not satisfy the
+    correction schema).  A valid reply that the engine's evidence or mathematics
+    then rejects never becomes a fallback: that is a finding about the marking
+    and it goes to review.
+
+    ``ProviderSettings`` validates this list against
+    :data:`app.core.marking_policy.MARKING_MODELS` at boot: a reordered, extended
+    or duplicated route is refused rather than silently used.
 
     ``review`` is the independent evidence checker, used only by the optional
-    double check and the blind transcription.  It must not be the marking model
-    for a disagreement to mean anything, so it names ``gemini-3.5-flash-lite``
-    and **no marking-model fallback**: falling back into a primary would make
-    the "independent" reading the model that produced the marks, which is the
-    defect the transcription comparison exists to detect.  A role with no
-    permitted model refuses at the routing boundary instead of borrowing the
-    marking model.
+    double check and the blind transcription.  It names the two secondary models.
+    They are also the last resort of the marking route, so a paper one of them
+    marked is *not* an independent reading of that paper; Aetrix decides that
+    from the ledger (``transcription.classify_independence``), records it as a
+    prompt check rather than an independent one, and never presents it as
+    independent.
 
     ``lightweight`` is the blind transcription reader: extraction and reading
-    work, performed by ``gemini-3.1-flash-lite``.  It never marks a paper; a
-    Lite model cannot be selected for marking or reached as a marking fallback.
+    work, performed by ``gemini-3.1-flash-lite``.
 
     ``gemini-2.5-flash`` was retired by Google on 2026-10-20 and is no longer
     named by any default chain.  A deployment that still names it fails at the
@@ -350,7 +358,19 @@ def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
 
     return {
         "primary": [
-            ModelChainEntry(model=PRODUCTION_MARKING_MODEL),
+            # Primary tier, in priority order.
+            ModelChainEntry(model="gemini-4-hydrogen"),
+            ModelChainEntry(model="gemini-3.8-flash", timeout_seconds=300.0),
+            ModelChainEntry(model="gemini-3.6-flash", timeout_seconds=300.0),
+            # Secondary tier: last resort, never an assignment.
+            ModelChainEntry(
+                model="gemini-3.5-flash-lite",
+                timeout_seconds=180.0,
+                # Measured: this model answers 400 to ``thinkingConfig``, so the
+                # block is omitted for it instead of rediscovering the 400.
+                thinking_config_unsupported=True,
+            ),
+            ModelChainEntry(model="gemini-3.1-flash-lite", timeout_seconds=180.0),
         ],
         # The evidence checker first; the blind reader after it.  A review call
         # takes the first, a transcription call skips it and takes the second,
@@ -488,14 +508,21 @@ class ProviderSettings(BaseModel):
 
     @model_validator(mode="after")
     def _production_marking_policy(self) -> ProviderSettings:
-        """Refuse a configuration that could mark with another model.
+        """Refuse a marking configuration that is not the declared route.
 
-        Three facts are checked at boot rather than discovered during a paid
-        run: the primary role names the one production marking model, the
-        marking chain has no fallback, and no chain names a disabled Lite model.
+        Four facts are checked at boot rather than discovered during a paid run:
+
+        * the assigned model is an assignable primary;
+        * every enabled route entry is a verified marking model;
+        * the enabled entries follow the declared route order, with no duplicate
+          and no sixth model;
+        * the assignment is present in the route, so a job can always walk it.
+
+        Ordering is enforced rather than assumed because the order *is* the
+        architecture: 4 Hydrogen, 3.8 Flash, 3.6 Flash, then the two Lite models.
         """
 
-        problem = marking_model_problem(self.model_primary)
+        problem = assignment_problem(self.model_primary)
         if problem is not None:
             raise ValueError(
                 f"AETRIX_PROVIDER__MODEL_PRIMARY is not usable for marking. {problem}"
@@ -506,28 +533,50 @@ class ProviderSettings(BaseModel):
         if not enabled:
             raise ValueError(
                 "The primary (marking) model chain has no enabled entry. Configure "
-                f"at least one of the verified marking models: "
-                f"{', '.join(PRIMARY_MARKING_MODELS)}."
+                f"the marking route: {', '.join(MARKING_MODELS)}."
             )
-        # The chain may name every verified primary, because the scheduler picks
-        # one per paper.  It may not name a fourth model, a duplicate, or a model
-        # the registry has not verified -- and a marking request still names one
-        # explicit model, so this list is a pool of eligible models, not a
-        # fallback chain that could swap mid-paper.
-        seen: list[str] = []
-        for entry in enabled:
-            problem = marking_model_problem(entry.model)
+
+        route = [entry.model for entry in enabled]
+        for model in route:
+            problem = marking_model_problem(model)
             if problem is not None:
                 raise ValueError(
-                    f"The primary (marking) model chain names {entry.model!r}, "
+                    f"The primary (marking) model chain names {model!r}, "
                     f"which may not mark a production paper. {problem}"
                 )
-            if entry.model in seen:
+            if route.count(model) > 1:
                 raise ValueError(
-                    f"The primary (marking) model chain names {entry.model!r} "
-                    "more than once; a paper is marked by one model once."
+                    f"The primary (marking) model chain names {model!r} more than "
+                    "once; a marking operation visits each model at most once."
                 )
-            seen.append(entry.model)
+            if model not in MARKING_MODELS:
+                raise ValueError(
+                    f"The primary (marking) model chain names {model!r}, which is "
+                    f"not on the declared route. The route is "
+                    f"{', '.join(MARKING_MODELS)}."
+                )
+
+        positions = [MARKING_MODELS.index(model) for model in route]
+        if positions != sorted(positions):
+            raise ValueError(
+                "The primary (marking) model chain is out of order. The declared "
+                f"route is {', '.join(MARKING_MODELS)}; a fallback may only move "
+                "forward through it."
+            )
+
+        if not any(model in PRIMARY_MARKING_MODELS for model in route):
+            raise ValueError(
+                "The primary (marking) model chain names no primary model. A paper "
+                "is assigned to a primary; the secondary tier is only a fallback. "
+                f"Assignable models: {', '.join(PRIMARY_MARKING_MODELS)}."
+            )
+
+        if self.model_primary not in route:
+            raise ValueError(
+                f"AETRIX_PROVIDER__MODEL_PRIMARY is {self.model_primary!r}, but the "
+                "marking route does not include it, so a job assigned to it could "
+                f"never fall back. Route: {', '.join(route)}."
+            )
 
         # A non-marking chain is not judged by the marking rule: the two
         # independent checkers are Lite models by design, and refusing them here
@@ -625,8 +674,15 @@ class ProviderSettings(BaseModel):
                     "make a call"
                 )
             models = [entry.model for entry in entries]
-            if len(models) != len(set(models)):
-                raise ValueError(f"model chain {role!r} repeats a model")
+            repeated = next(
+                (model for model in models if models.count(model) > 1), None
+            )
+            if repeated is not None:
+                raise ValueError(
+                    f"model chain {role!r} repeats a model: {repeated!r} is named "
+                    "more than once. A marking operation visits each model at most "
+                    "once."
+                )
         return value
 
 

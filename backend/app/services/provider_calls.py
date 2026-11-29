@@ -37,9 +37,13 @@ from ..core.config import MODEL_CHAIN_ROLES, ModelChainEntry, Settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.marking_policy import (
+    MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
+    assignment_problem,
     is_disabled_marking_model,
+    marking_group,
     marking_model_problem,
+    route_after,
 )
 from ..core.model_permissions import (
     AICapability,
@@ -80,6 +84,7 @@ from ..providers.routing import (
     RoutingAction,
     classify_failure,
     decide,
+    quota_is_project_scoped,
 )
 from .credential_pools import POOL_NOTE, quarantine_for
 from .quota import day_start
@@ -190,6 +195,12 @@ class ProviderCallResult:
     #: to say which pool spent a request must not have to guess.
     pool_id: str = ""
     credential_id: uuid.UUID | None = None
+    #: ``PRIMARY``/``SECONDARY`` for a marking call, derived from the verified
+    #: registry so an attempt can never be attributed to the wrong tier.
+    model_group: str = ""
+    #: The whole ordered route this operation was allowed to walk, so a caller can
+    #: tell "tried once and succeeded" from "fell back past two failures".
+    route: tuple[str, ...] = ()
 
 
 class CredentialPool:
@@ -595,7 +606,9 @@ class ProviderCallService:
 
         selected = selected_model(self.session, self.settings, role)
         if role == "primary":
-            problem = marking_model_problem(selected)
+            # A saved primary selection is an *assignment*, so a secondary model
+            # is refused here even though it may mark as a fallback.
+            problem = assignment_problem(selected)
             if problem is not None:
                 raise AppError(
                     ErrorCode.CONFIGURATION_ERROR,
@@ -663,15 +676,12 @@ class ProviderCallService:
             if is_permitted(entry.model, check):
                 chain.append(entry)
 
-        if check is AICapability.MARKING and len(chain) > 1:
-            # Marking is the one capability that is *assigned*, not walked.  The
-            # three verified primary models are alternatives across papers; a
-            # second entry here would be a silent substitution of the model
-            # recorded on the paper, which is exactly what the marking policy
-            # forbids.  The scheduler chose this model before the job existed;
-            # a failure here is reported, not routed around.
-            chain = chain[:1]
-
+        # A marking chain is no longer truncated to one entry.  That truncation
+        # was the defect that made a recoverable 503 on the assigned model end the
+        # job: the call path was handed a chain it could never walk.  The order of
+        # this chain is the deployment's own configuration, which
+        # ``ProviderSettings`` validates against the declared route (primaries
+        # first, then secondaries) at boot, so a fallback can only move forward.
         if not chain:
             raise AppError(
                 ErrorCode.CONFIGURATION_ERROR,
@@ -771,10 +781,16 @@ class ProviderCallService:
         marking: bool = False,
     ) -> AppError:
         if marking:
+            described = ", ".join(
+                f"{model} ({marking_group(model) or 'UNKNOWN'})" for model in attempted
+            ) or "no model was reached"
             message = (
-                f"The production marking model {PRODUCTION_MARKING_MODEL} did not "
-                "return a usable response. Nothing was marked, and this build "
-                "does not fall back to another model."
+                "No model on the marking route returned a usable response. "
+                f"Attempted, in order: {described}. Nothing was marked: no award "
+                "was invented and the job stays reviewable and resumable. The "
+                f"route is {', '.join(MARKING_MODELS)}. A reply that the engine's "
+                "evidence or mathematical checks reject is never re-asked of "
+                "another model."
             )
         else:
             message = (
@@ -787,7 +803,11 @@ class ProviderCallService:
             details={
                 "chain": [entry.model for entry in chain],
                 "attempted": attempted,
+                "attempted_groups": {
+                    model: marking_group(model) for model in attempted
+                },
                 "last_failure": last,
+                "marking_route": list(MARKING_MODELS),
                 "production_marking_model": PRODUCTION_MARKING_MODEL,
             },
         )
@@ -820,13 +840,29 @@ class ProviderCallService:
         # purpose decides the permission and the chain supplies the models.
         capability = capability_for_call(role=role, purpose=purpose)
         if model is not None:
-            # The marking pipeline names its model explicitly.  One entry means
-            # one model: there is no fallback that could change the marking
-            # model while the job still records the configured one.
+            # The marking pipeline names the model the paper was assigned to.  That
+            # model is where the walk starts, not the whole route: the entries
+            # behind it are the declared marking route, in declared order, from
+            # the assignment onward.  A recoverable provider failure therefore
+            # moves to the next model on the route instead of ending the job;
+            # ``app/providers/routing.py`` still decides *which* failures count.
             problem = marking_model_problem(model)
             if problem is not None:
                 raise AppError(ErrorCode.CONFIGURATION_ERROR, problem)
-            chain = [ModelChainEntry(model=model)]
+            start = ModelChainEntry(model=model)
+            configured = {
+                entry.model: entry
+                for entry in (self.settings.provider.model_chains.get("primary") or [])
+                if entry.enabled
+            }
+            chain = [start]
+            for candidate in route_after(model):
+                entry = configured.get(candidate)
+                if entry is None:
+                    # Disabled in this deployment.  It is skipped, not deleted, so
+                    # re-enabling it restores its place in the route.
+                    continue
+                chain.append(entry)
             role = "primary"
             capability = AICapability.MARKING
         else:
@@ -1014,6 +1050,12 @@ class ProviderCallService:
                         attempts_allowed=attempts_allowed,
                         next_model_available=next_model_available,
                         other_credential_available=other_credential,
+                        # A project-wide refusal is shared by every model on that
+                        # project, so the route stops instead of spending the rest
+                        # of the allowance to learn the same answer.
+                        quota_project_scoped=quota_is_project_scoped(
+                            error.provider_message
+                        ),
                     )
                     self._record(
                         tenant_id=tenant_id,
@@ -1178,6 +1220,8 @@ class ProviderCallService:
                         # attribution that is unknown must not fail a paid call.
                         pool_id=getattr(lease, "pool_id", ""),
                         credential_id=getattr(lease, "credential_id", None),
+                        model_group=marking_group(model) or "",
+                        route=tuple(item.model for item in chain),
                     )
 
         if chain and not attempted and blocked and len(blocked) == len(chain):
@@ -1213,9 +1257,9 @@ class ProviderCallService:
             if model is not None:
                 message = (
                     "No provider credential is available within its project's "
-                    f"quota for {PRODUCTION_MARKING_MODEL}, the production "
-                    "marking model. Nothing was marked and no other model was "
-                    "tried."
+                    "quota for any model on the marking route ("
+                    f"{', '.join(sorted(uncredentialed))}). Nothing was marked and "
+                    "no request was sent."
                 )
             raise AppError(
                 ErrorCode.PROVIDER_UNAVAILABLE,

@@ -47,10 +47,11 @@ from enum import StrEnum
 from typing import Any
 
 from .marking_policy import (
+    MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
-    is_disabled_marking_model,
-    is_primary_marking_model,
+    is_marking_model,
+    marking_model_problem,
     normalise_model_id,
 )
 
@@ -171,13 +172,16 @@ class RoleConfigurationProblem(ValueError):
 def marking_permission(model: str | None) -> PermissionStatus:
     """The marking permission, read from the production marking policy.
 
-    ``gemini-3.6-flash`` is ``ENABLED``; every other id is ``DISABLED``.  The
-    marking policy is the authority, so this cannot widen it.
+    All five route models are ``ENABLED`` for marking: three primaries that may be
+    assigned a paper and two secondaries that may only answer a recoverable
+    fallback.  Every other id is ``DISABLED``.  The marking policy is the
+    authority, so this cannot widen it, and *assignability* is narrower than this
+    permission — see ``marking_policy.assignment_problem``.
     """
 
     return (
         PermissionStatus.ENABLED
-        if is_primary_marking_model(model)
+        if is_marking_model(model)
         else PermissionStatus.DISABLED
     )
 
@@ -274,17 +278,9 @@ def permission_problem(
     if not candidate:
         return f"No model is configured for {role.value}."
     if role is AICapability.MARKING:
-        verified = ", ".join(PRIMARY_MARKING_MODELS)
-        if is_disabled_marking_model(candidate):
-            return (
-                f"{candidate} cannot mark a paper: it is a disabled lightweight "
-                f"or independent checking model. The verified marking models are "
-                f"{verified}, and a paper is never moved to another of them "
-                "after a failure."
-            )
-        return (
-            f"{candidate} cannot mark a paper. The verified marking models are "
-            f"{verified}."
+        return marking_model_problem(candidate) or (
+            f"{candidate} cannot mark a paper. The verified marking route is "
+            f"{', '.join(MARKING_MODELS)}."
         )
     if status is PermissionStatus.RESERVED:
         return (
@@ -371,7 +367,8 @@ def model_permission_report() -> dict[str, Any]:
     }
     return {
         "marking_model": PRODUCTION_MARKING_MODEL,
-        "marking_models": list(PRIMARY_MARKING_MODELS),
+        "marking_models": list(MARKING_MODELS),
+        "primary_marking_models": list(PRIMARY_MARKING_MODELS),
         "models": rows,
         "role_capabilities": {
             role: capability.value for role, capability in MODEL_CHAIN_CAPABILITY.items()
@@ -397,13 +394,14 @@ def model_permission_report() -> dict[str, Any]:
         },
         "specialist_roles_implemented": True,
         "note": (
-            "Marking is active with the verified primary models ("
-            f"{', '.join(PRIMARY_MARKING_MODELS)}); one model marks a given paper "
-            "and no model is substituted for it after a failure. Blind "
-            "transcription and independent evidence review are separate roles "
-            "held by separate models, so neither reading is the marking model's "
-            "own. A role with no permitted model refuses before a request is "
-            "sent."
+            "Marking is active across the five-model route ("
+            f"{', '.join(MARKING_MODELS)}): a paper is assigned to one primary, "
+            "and a recoverable provider failure walks the rest of the route in "
+            "order, primary tier before secondary tier. A valid reply that the "
+            "engine's own evidence or mathematical checks reject is never "
+            "re-asked of another model. Blind transcription and independent "
+            "evidence review are separate readings; a model that marked a paper "
+            "is not treated as an independent reading of it."
         ),
     }
 

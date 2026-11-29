@@ -55,11 +55,19 @@ class CatalogueProjectRead(BaseModel):
 
 
 class MarkingPolicyRead(BaseModel):
-    """The single-model policy the engine enforces, shown to operators."""
+    """The five-model routing policy the engine enforces, shown to operators.
+
+    ``assignable_models`` is the primary tier (a paper is assigned to one of
+    them); ``secondary_models`` is the last resort of the same route;
+    ``route``/``primary_chain`` is the order the correction worker walks.
+    """
 
     marking_model: str
-    disabled_models: list[str]
+    assignable_models: list[str] = []
+    primary_models: list[str] = []
+    secondary_models: list[str] = []
     primary_chain: list[str]
+    route: list[str] = []
     enforced: bool
     note: str
 

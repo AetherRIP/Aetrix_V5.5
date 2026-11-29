@@ -275,6 +275,28 @@ export type JobReviewDecision = {
   created_at: string
 }
 
+/** One marking attempt for a job, in the order it was made. */
+export type JobModelAttempt = {
+  model: string
+  /** PRIMARY (assignable), SECONDARY (last resort) or UNKNOWN. */
+  group: 'PRIMARY' | 'SECONDARY' | 'UNKNOWN'
+  /** Masked Aetrix pool reference; never the key. */
+  credential_ref: string | null
+  role: string | null
+  chain_position: number | null
+  attempt_index: number | null
+  success: boolean
+  routing_decision: string | null
+  error_category: string | null
+  provider_code: string | null
+  http_status: number | null
+  latency_ms: number | null
+  input_tokens: number | null
+  output_tokens: number | null
+  cost_usd: number | null
+  created_at: string
+}
+
 export type JobDetail = Job & {
   events: JobEvent[]
   submission: JobSubmissionContext | null
@@ -283,6 +305,7 @@ export type JobDetail = Job & {
   provider_call: JobProviderCall | null
   review_decisions: JobReviewDecision[]
   review_reasons: string[]
+  model_attempts: JobModelAttempt[]
 }
 
 export type BlueprintCriterion = {

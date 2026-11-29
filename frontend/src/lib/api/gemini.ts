@@ -156,6 +156,12 @@ export type RegisteredModel = {
   display_name: string
   role: 'primary' | 'transcription_checker' | 'evidence_checker'
   priority: number
+  /** The marking tier this model belongs to; null when it is not on the route. */
+  marking_group: 'PRIMARY' | 'SECONDARY' | null
+  /** Position within its own marking tier, from the backend registry. */
+  marking_priority: number | null
+  /** Whether the registry permits this model to mark at all. */
+  can_mark: boolean
   stability: string
   context_limit: number
   max_output: number
@@ -174,9 +180,13 @@ export type RegisteredModel = {
 
 export type ModelRegistryReport = {
   verified_on: string
+  /** The assignable tier: a paper is created for one of these. */
   primary_models: RegisteredModel[]
+  /** The last resort of the same route, in declared order. */
+  secondary_models: RegisteredModel[]
   checker_models: RegisteredModel[]
-  marking_excluded: string[]
+  /** The order the correction worker walks: primaries, then secondaries. */
+  marking_route: string[]
   retiring: string[]
   sources: Record<string, string>
 }
@@ -388,11 +398,16 @@ export type CatalogueProject = {
 }
 
 export type MarkingPolicy = {
-  /** The only model a production correction job may mark with. */
+  /** The model an unconfigured deployment marks with (the first primary). */
   marking_model: string
-  /** Lightweight models that cannot be selected or reached as a fallback. */
-  disabled_models: string[]
+  /** The primary tier: models a paper may be assigned to. */
+  assignable_models?: string[]
+  primary_models?: string[]
+  /** The secondary tier: last resort of the route, never an assignment. */
+  secondary_models?: string[]
+  /** The ordered route the correction worker walks. */
   primary_chain: string[]
+  route?: string[]
   enforced: boolean
   note: string
 }

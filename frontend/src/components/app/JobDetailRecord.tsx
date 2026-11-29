@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react'
-import type { JobDetail } from '../../lib/api/types'
+import type { JobDetail, JobModelAttempt } from '../../lib/api/types'
 import {
   elapsed,
   engineProvenance,
@@ -283,6 +283,8 @@ export function JobDetailRecord({ job }: { job: JobDetail }) {
         </section>
       </div>
 
+      <ModelAttempts attempts={job.model_attempts} state={job.state} />
+
       <section className="rd-job__block" aria-labelledby="jd-documents">
         <h3 className="rd-job__group-title" id="jd-documents">
           Documents <span className="rd-job__group-note mono">{job.documents.length}</span>
@@ -401,6 +403,113 @@ export function JobDetailRecord({ job }: { job: JobDetail }) {
         )}
       </section>
     </div>
+  )
+}
+
+function attemptOutcome(attempt: JobModelAttempt): string {
+  if (attempt.success) return 'Usable response'
+  const parts = ['No usable response']
+  if (attempt.error_category) parts.push(attempt.error_category.replace(/_/g, ' '))
+  if (attempt.http_status) parts.push(`HTTP ${attempt.http_status}`)
+  return parts.join(' · ')
+}
+
+function routingReason(attempt: JobModelAttempt): string {
+  switch (attempt.routing_decision) {
+    case 'NEXT_MODEL':
+      return 'moved to the next model on the route'
+    case 'RETRY_SAME_MODEL':
+      return 'retried on the same model'
+    case 'ROTATE_CREDENTIAL':
+      return 'retried with another pool, same model'
+    case 'STOP':
+      return 'stopped the route'
+    case 'SUCCESS':
+      return 'accepted'
+    default:
+      return attempt.routing_decision ?? 'not recorded'
+  }
+}
+
+/**
+ * Every marking attempt recorded for this job, in order.
+ *
+ * The rows are the stored usage ledger, not a reconstruction: a model listed
+ * here really was called, and a successful row is really the reply that was
+ * used. A fallback is therefore visible as its own row rather than inferred
+ * from the final state.
+ */
+function ModelAttempts({ attempts, state }: { attempts: JobModelAttempt[]; state: string }) {
+  if (attempts.length === 0) {
+    return (
+      <section className="rd-job__block" aria-labelledby="jd-attempts">
+        <h3 className="rd-job__group-title" id="jd-attempts">
+          Correction model attempts
+        </h3>
+        <p className="app-hint">
+          No marking request has been recorded for this job, so no model has answered it yet.
+        </p>
+      </section>
+    )
+  }
+
+  const accepted = attempts.filter((attempt) => attempt.success)
+  const answering = accepted.length > 0 ? accepted[accepted.length - 1] : null
+
+  return (
+    <section className="rd-job__block" aria-labelledby="jd-attempts">
+      <h3 className="rd-job__group-title" id="jd-attempts">
+        Correction model attempts{' '}
+        <span className="rd-job__group-note mono">{attempts.length}</span>
+      </h3>
+      <div className="table-scroll">
+        <table className="data-table">
+          <caption className="visually-hidden">Marking model attempts for this job</caption>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Group</th>
+              <th scope="col">Key pool</th>
+              <th scope="col">Result</th>
+              <th scope="col">Routing</th>
+              <th scope="col">Latency</th>
+              <th scope="col">Tokens</th>
+              <th scope="col">Recorded</th>
+            </tr>
+          </thead>
+          <tbody>
+            {attempts.map((attempt, position) => (
+              <tr key={`${attempt.model}-${position}-${attempt.created_at}`}>
+                <td className="data-table__strong mono">{attempt.model}</td>
+                <td className="mono">{attempt.group}</td>
+                <td className="mono">{attempt.credential_ref ?? 'not recorded'}</td>
+                <td data-tone={attempt.success ? 'positive' : 'attention'}>
+                  {attemptOutcome(attempt)}
+                </td>
+                <td>{routingReason(attempt)}</td>
+                <td className="mono">
+                  {attempt.latency_ms != null ? `${attempt.latency_ms} ms` : '—'}
+                </td>
+                <td className="mono">
+                  {attempt.input_tokens != null || attempt.output_tokens != null
+                    ? `${attempt.input_tokens ?? '—'} in · ${attempt.output_tokens ?? '—'} out`
+                    : '—'}
+                </td>
+                <td className="mono">{formatTime(attempt.created_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="gem-footnote">
+        {answering
+          ? `The reply used for this run came from ${answering.model} (${answering.group}).`
+          : 'No model returned a usable response, so no award was produced from these attempts.'}{' '}
+        {state === 'COMPLETED'
+          ? 'A usable reply is not an approval: the result still passes through the engine\u2019s evidence and mathematical checks and, where a question needs it, a person.'
+          : 'This run has not completed, so nothing from it is approved.'}
+      </p>
+    </section>
   )
 }
 

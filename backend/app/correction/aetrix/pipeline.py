@@ -50,10 +50,14 @@ from ...audit.service import AuditService
 from ...core.config import CORRECTION_ENGINE_VERSION, Settings
 from ...core.errors import AppError, ErrorCode
 from ...core.ids import sha256_hex, utcnow
+from ...core.logging import get_logger
 from ...core.marking_policy import (
+    MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
+    assignment_problem,
     is_primary_marking_model,
+    marking_group,
 )
 from ...db.models import (
     Assignment,
@@ -137,6 +141,8 @@ from .whole_paper import (
     paper_sha256,
     parse_whole_paper,
 )
+
+logger = get_logger("aetrix.correction.pipeline")
 
 #: The page cap one question-level request carries.  It is the transcription
 #: request ceiling by construction, so a configured page limit can never promise
@@ -1642,13 +1648,16 @@ class _MarkingRun:
 
     # -- one question ----------------------------------------------------
     def _marking_model(self) -> str:
-        """The model assigned to mark this paper, decided once.
+        """The model this paper was *assigned* to, where the route starts.
 
-        The scheduler records the assignment on the job before the first paid
-        request, so a resumed job keeps the model that started it and a paper is
-        never marked by two models.  With no recorded assignment the configured
-        default applies.  Either way the answer is one model: the three verified
-        primaries are alternatives across papers, never inside one paper.
+        The assignment is recorded on the job before the first paid request, so a
+        resumed job keeps the model it was created for.  With no recorded
+        assignment the configured default (the highest priority primary) applies,
+        and it is stamped here so the audit has one.
+
+        This is the start of the walk, not its only entry: a recoverable provider
+        failure moves on through the declared route, and the model that actually
+        answers is what ``_remember_marking_model`` records.
         """
 
         assigned = (getattr(self.job, "primary_model", None) or "").strip()
@@ -1658,49 +1667,75 @@ class _MarkingRun:
                 ErrorCode.CONFIGURATION_ERROR,
                 f"This paper is assigned to {candidate!r}, which is not a "
                 "verified primary marking model. Nothing was sent to the "
-                "provider and no other model was tried.",
+                "provider.",
                 details={
                     "assigned_model": candidate,
-                    "verified_marking_models": list(PRIMARY_MARKING_MODELS),
+                    "assignable_models": list(PRIMARY_MARKING_MODELS),
                 },
             )
+        if not assigned:
+            self.job.primary_model = candidate
         return candidate
 
     def _remember_marking_model(self, call: Any) -> None:
         """Record which model actually read this paper's script.
 
-        The blind transcription is only independent of the marking if a
-        different model answers it, and a resumed job needs that fact after this
-        execution has gone.  Populated both by ``call_model`` and by ``accept``:
-        in parallel correction the call happens on a worker thread with a replica
-        of this run, so the orchestrator's list must be told separately.
+        The answering model is not always the assigned one: a recoverable provider
+        failure walks the marking route, and a later entry can answer.  Every
+        answering model is accumulated in ``marking_models`` so the blind
+        transcription can tell whether its reading is genuinely independent of
+        the marking, and the append-only usage ledger records the same fact for a
+        resumed job.
+
+        The job's ``primary_model`` is the *assignment* and is deliberately not
+        overwritten by a fallback: it is what the job was created for, and a
+        resumed operation starts the walk there again.  Which model actually
+        answered is read from the usage rows, which is the only source that stays
+        true across a resume.
+
+        A reply from a model outside the route, or from one *before* the
+        assignment, is a provider or configuration contradiction and is refused
+        rather than attributed.
         """
 
         model = (getattr(call.response, "model", None) or "").strip()
         if not model:
             return
         assigned = (getattr(self.job, "primary_model", None) or "").strip()
-        if not is_primary_marking_model(model) or (assigned and model != assigned):
-            # The request named one model, so a different model answering is a
-            # provider or configuration contradiction -- including a silent
-            # substitution between two verified primaries.  Record it as a
-            # refusal rather than attributing the paper to another model.
+        route = list(MARKING_MODELS)
+        if model not in route:
             raise AppError(
                 ErrorCode.CONFIGURATION_ERROR,
                 f"A marking request for this paper was answered by {model!r}, "
-                f"but it is assigned to {assigned or PRODUCTION_MARKING_MODEL!r}. "
-                "Nothing from that reply was stored.",
+                "which is not on the marking route. Nothing from that reply was "
+                "stored.",
+                details={"answered_by": model, "marking_route": route},
+            )
+        if assigned in route and route.index(model) < route.index(assigned):
+            raise AppError(
+                ErrorCode.CONFIGURATION_ERROR,
+                f"A marking request for this paper was answered by {model!r}, "
+                f"which is earlier on the marking route than the paper's "
+                f"assignment {assigned!r}. Nothing from that reply was stored.",
                 details={
                     "answered_by": model,
-                    "assigned_model": assigned or PRODUCTION_MARKING_MODEL,
-                    "verified_marking_models": list(PRIMARY_MARKING_MODELS),
+                    "assigned_model": assigned,
+                    "marking_route": route,
                 },
             )
         self.marking_models.add(model)
-        # The job records the model that actually answered, not merely the one
-        # that was configured.  With one explicit entry these are the same; the
-        # assignment makes the audit compare the real reply.
-        self.job.primary_model = model
+        # A fallback is a real, recorded fact about this call.  It is surfaced
+        # rather than silently accepted: the attempt is in the ledger, and this
+        # log line names the group so an operator reading the worker log sees the
+        # tier that answered.
+        if assigned and model != assigned:
+            logger.info(
+                "marking fallback answered job %s: %s (%s) after assignment %s",
+                getattr(self.job, "id", None),
+                model,
+                marking_group(model) or "UNKNOWN",
+                assigned,
+            )
 
     def mark(
         self,
@@ -2614,11 +2649,13 @@ class AetrixPipeline(CorrectionPipeline):
                 "recorded_model": current.primary_model,
                 "verified_marking_models": list(PRIMARY_MARKING_MODELS),
                 "message": (
-                    f"This job records {current.primary_model!r} as its marking "
-                    "model, which is not a verified primary marking model. It was "
-                    f"not marked. The verified models are "
-                    f"{', '.join(PRIMARY_MARKING_MODELS)}; re-create the job to "
-                    "mark this paper with one of them."
+                    assignment_problem(current.primary_model)
+                    or (
+                        f"This job records {current.primary_model!r} as its marking "
+                        "model, which is not a verified primary marking model. It "
+                        "was not marked. Re-create the job to mark this paper with "
+                        f"one of {', '.join(PRIMARY_MARKING_MODELS)}."
+                    )
                 ),
             }
             runs.record_run(

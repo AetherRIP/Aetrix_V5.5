@@ -69,6 +69,14 @@ class RegisteredModel:
     #: Thinking levels the API accepts, as documented.  Empty when thinking is
     #: unsupported, so a caller never sends an unsupported level.
     thinking_levels: tuple[str, ...] = field(default_factory=tuple)
+    #: ``PRIMARY``, ``SECONDARY`` or empty for a model that is not in the marking
+    #: architecture at all.  The group is a property of the *marking* route, which
+    #: is why it is recorded separately from ``role``: the two Lite models are
+    #: evidence/transcription checkers *and* the second tier of the marking route.
+    marking_group: str = ""
+    #: Priority within the model's own group, ascending.  ``None`` for a model
+    #: outside the marking architecture.
+    marking_priority: int | None = None
 
     @property
     def retiring(self) -> bool:
@@ -81,10 +89,16 @@ class RegisteredModel:
         Marking needs a stable model that accepts page images and PDFs and can
         return the structured result the pipeline parses.  A preview model or one
         without structured output is never a marking model.
+
+        Membership of the marking architecture is the ``marking_group``, not the
+        specialist ``role``.  A SECONDARY model may mark only as the last resort
+        of a recoverable provider failure, never as a paper's assignment; the
+        assignment rule lives in :mod:`app.core.marking_policy`, which is the only
+        place that can narrow this property.
         """
 
         return (
-            self.role == ROLE_PRIMARY
+            self.marking_group in ("PRIMARY", "SECONDARY")
             and self.stability == "stable"
             and self.pdf_input
             and self.image_input
@@ -109,6 +123,9 @@ class RegisteredModel:
             "free_tier_used_for_product_improvement": (
                 self.free_tier_used_for_product_improvement
             ),
+            "marking_group": self.marking_group or None,
+            "marking_priority": self.marking_priority,
+            "can_mark": self.can_mark,
             "retirement_date": (
                 self.retirement_date.isoformat() if self.retirement_date else None
             ),
@@ -130,6 +147,8 @@ PRIMARY_MODELS: tuple[RegisteredModel, ...] = (
         display_name="Gemini 4 Hydrogen",
         role=ROLE_PRIMARY,
         priority=1,
+        marking_group="PRIMARY",
+        marking_priority=1,
         stability="stable",
         context_limit=1_048_576,
         max_output=65_536,
@@ -154,6 +173,8 @@ PRIMARY_MODELS: tuple[RegisteredModel, ...] = (
         display_name="Gemini 3.8 Flash",
         role=ROLE_PRIMARY,
         priority=2,
+        marking_group="PRIMARY",
+        marking_priority=2,
         stability="stable",
         context_limit=1_048_576,
         max_output=65_536,
@@ -177,6 +198,8 @@ PRIMARY_MODELS: tuple[RegisteredModel, ...] = (
         display_name="Gemini 3.6 Flash",
         role=ROLE_PRIMARY,
         priority=3,
+        marking_group="PRIMARY",
+        marking_priority=3,
         stability="stable",
         context_limit=1_048_576,
         max_output=65_536,
@@ -204,6 +227,8 @@ CHECKER_MODELS: tuple[RegisteredModel, ...] = (
         display_name="Gemini 3.1 Flash-Lite",
         role=ROLE_TRANSCRIPTION_CHECKER,
         priority=1,
+        marking_group="SECONDARY",
+        marking_priority=2,
         stability="stable",
         context_limit=1_048_576,
         max_output=65_536,
@@ -229,6 +254,8 @@ CHECKER_MODELS: tuple[RegisteredModel, ...] = (
         display_name="Gemini 3.5 Flash-Lite",
         role=ROLE_EVIDENCE_CHECKER,
         priority=1,
+        marking_group="SECONDARY",
+        marking_priority=1,
         stability="stable",
         context_limit=1_048_576,
         max_output=65_536,
@@ -254,13 +281,61 @@ REGISTRY: dict[str, RegisteredModel] = {
 }
 
 #: The primary marking models in declared priority order (highest first).
+#: These are the models a paper may be *assigned* to.
 PRIMARY_ORDER: tuple[str, ...] = tuple(model.model_id for model in PRIMARY_MODELS)
 
-#: Model ids that may never mark.  Recorded explicitly, because these are the
-#: intended checkers: a checker that also marks is not independent.
-MARKING_EXCLUDED: frozenset[str] = frozenset(
-    model.model_id for model in CHECKER_MODELS
+#: The secondary marking models in declared priority order.  They are the last
+#: resort of the marking route: a secondary model is reached only after every
+#: primary has failed a recoverable provider check.  A paper is never assigned
+#: to one, and a secondary model that marks a paper is no longer independent of
+#: it for the evidence/transcription checks (``transcription.classify_independence``
+#: reads the ledger and reaches exactly that conclusion).
+SECONDARY_ORDER: tuple[str, ...] = tuple(
+    model.model_id
+    for model in sorted(
+        (item for item in CHECKER_MODELS if item.marking_group == "SECONDARY"),
+        key=lambda item: (item.marking_priority or 0, item.model_id),
+    )
 )
+
+#: The complete marking route, primary tier first.  This is the single order the
+#: provider call path walks when a marking request has to fall back.
+MARKING_ROUTE_ORDER: tuple[str, ...] = (*PRIMARY_ORDER, *SECONDARY_ORDER)
+
+#: Groups, in the order the route crosses them.
+MARKING_GROUPS: tuple[str, ...] = ("PRIMARY", "SECONDARY")
+
+
+def marking_group_of(model_id: str | None) -> str | None:
+    """``PRIMARY``/``SECONDARY`` for a marking model, ``None`` otherwise."""
+
+    model = get_model(model_id)
+    return model.marking_group if model and model.can_mark else None
+
+
+def marking_priority_of(model_id: str | None) -> int | None:
+    """The model's position within its own marking group, or ``None``."""
+
+    model = get_model(model_id)
+    return model.marking_priority if model else None
+
+
+def route_after(model_id: str | None) -> tuple[str, ...]:
+    """Every model after ``model_id`` on the marking route, in order.
+
+    An id outside the route returns the whole route: a caller that asked for a
+    model the registry does not route still gets the configured order behind it.
+
+    The route is *not* truncated at the primary tier.  That truncation was the
+    defect this function replaces: it made every marking chain one entry long, so
+    a recoverable 503 on the assigned model ended the job.
+    """
+
+    candidate = normalise(model_id)
+    if candidate not in MARKING_ROUTE_ORDER:
+        return MARKING_ROUTE_ORDER
+    position = MARKING_ROUTE_ORDER.index(candidate)
+    return MARKING_ROUTE_ORDER[position + 1 :]
 
 
 def normalise(model_id: str | None) -> str:
@@ -296,6 +371,17 @@ def can_mark(model_id: str | None) -> bool:
     return bool(model and model.can_mark)
 
 
+def can_be_assigned(model_id: str | None) -> bool:
+    """Whether a paper may be *assigned* to this model.
+
+    Assignment is the primary tier only.  A secondary model marks as a recorded
+    fallback attempt, which is a different fact from being the model a job was
+    created for: the assignment explains the paper, the attempt explains the call.
+    """
+
+    return marking_group_of(model_id) == "PRIMARY"
+
+
 def marking_model_problem(model_id: str | None) -> str | None:
     """Why this model may not mark, in an operator's terms, or ``None``."""
 
@@ -304,12 +390,12 @@ def marking_model_problem(model_id: str | None) -> str | None:
     if model is None:
         return (
             f"{candidate or 'No model'} is not a verified marking model. "
-            f"Verified marking models: {', '.join(PRIMARY_ORDER)}."
+            f"Verified marking models: {', '.join(MARKING_ROUTE_ORDER)}."
         )
-    if model.model_id in MARKING_EXCLUDED:
+    if model.marking_group not in ("PRIMARY", "SECONDARY"):
         return (
-            f"{model.model_id} is an independent checking model. A checker that "
-            "marks a paper is not independent, so it may never mark one."
+            f"{model.model_id} is not part of the marking architecture. The "
+            f"marking route is {', '.join(MARKING_ROUTE_ORDER)}."
         )
     if model.stability != "stable":
         return (
@@ -333,6 +419,27 @@ def marking_model_problem(model_id: str | None) -> str | None:
     return None
 
 
+def assignment_problem(model_id: str | None) -> str | None:
+    """Why a paper may not be *assigned* to this model, or ``None``.
+
+    Every primary is assignable.  A secondary is not: it is reached only as a
+    fallback attempt, so recording it as the job's assignment would claim the
+    paper was marked by a model nobody chose.
+    """
+
+    problem = marking_model_problem(model_id)
+    if problem is not None:
+        return problem
+    if not can_be_assigned(model_id):
+        return (
+            f"{normalise(model_id)} is a secondary marking model; a paper is "
+            "assigned to one of the primary models and reaches a secondary only "
+            "as a fallback attempt. Assignable models: "
+            f"{', '.join(PRIMARY_ORDER)}."
+        )
+    return None
+
+
 def models_for_role(role: str) -> list[RegisteredModel]:
     """Every registered model holding ``role``, in priority order."""
 
@@ -348,6 +455,9 @@ def registry_report() -> dict[str, object]:
     return {
         "verified_on": _VERIFIED_ON.isoformat(),
         "primary_models": [model.as_report() for model in models_for_role(ROLE_PRIMARY)],
+        "secondary_models": [
+            get_model(model_id).as_report() for model_id in SECONDARY_ORDER
+        ],
         "checker_models": [
             model.as_report()
             for model in (
@@ -355,7 +465,7 @@ def registry_report() -> dict[str, object]:
                 *models_for_role(ROLE_EVIDENCE_CHECKER),
             )
         ],
-        "marking_excluded": sorted(MARKING_EXCLUDED),
+        "marking_route": list(MARKING_ROUTE_ORDER),
         "retiring": sorted(
             model.model_id
             for model in REGISTRY.values()
@@ -370,21 +480,28 @@ def registry_report() -> dict[str, object]:
 
 __all__ = [
     "CHECKER_MODELS",
-    "MARKING_EXCLUDED",
+    "MARKING_GROUPS",
+    "MARKING_ROUTE_ORDER",
     "PRIMARY_MODELS",
     "PRIMARY_ORDER",
     "REGISTRY",
     "ROLE_EVIDENCE_CHECKER",
     "ROLE_PRIMARY",
     "ROLE_TRANSCRIPTION_CHECKER",
+    "SECONDARY_ORDER",
     "ModelRegistryError",
     "RegisteredModel",
+    "assignment_problem",
+    "can_be_assigned",
     "can_mark",
     "get_model",
     "is_registered",
+    "marking_group_of",
     "marking_model_problem",
+    "marking_priority_of",
     "models_for_role",
     "normalise",
     "registry_report",
     "require_model",
+    "route_after",
 ]

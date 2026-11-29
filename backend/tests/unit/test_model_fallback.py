@@ -546,10 +546,11 @@ def test_a_safety_refusal_stops_the_chain_instead_of_evading_it() -> None:
 def test_every_model_failing_reports_one_row_per_real_attempt() -> None:
     """Attempt rows are never collapsed, and the chain cannot multiply them.
 
-    A three-model chain with a two-attempt budget would be six requests.  The
-    per-operation budget is three, the transient retry cap is one, and the
-    marking role permits one model, so the run makes exactly two requests and
-    records exactly two rows.
+    A three-entry chain with a two-attempt budget would be six requests.  The
+    per-operation budget is three and the transient retry cap is one, so the run
+    makes exactly three requests and records exactly three rows: two against the
+    first model (its retry), then one against the second before the operation
+    budget is spent.  The third entry is never reached.
     """
 
     provider = ScriptedProvider(
@@ -583,8 +584,10 @@ def test_every_model_failing_reports_one_row_per_real_attempt() -> None:
         _call(service)
 
     assert error.value.code.value == "PROVIDER_UNAVAILABLE"
-    assert provider.calls == [MODEL_A, MODEL_A]
-    assert len(usage.rows) == 2
+    # MODEL_B is not a registered marking model, so it is dropped from the chain;
+    # the walk is A (retry) then C, and the operation budget stops it there.
+    assert provider.calls == [MODEL_A, MODEL_A, MODEL_C]
+    assert len(usage.rows) == 3
     assert all(row["success"] is False for row in usage.rows)
 
 
@@ -671,8 +674,14 @@ def test_a_role_with_no_permitted_model_refuses_instead_of_calling_one() -> None
     assert usage.rows == []
 
 
-def test_an_explicit_marking_model_never_falls_back() -> None:
-    """The production marking call names one model and refuses a substitution."""
+def test_an_explicit_marking_model_reports_the_models_it_attempted() -> None:
+    """An exhausted marking call names every model it tried, in order.
+
+    The route is built from the declared order, so an explicit marking model is
+    the start of the walk rather than its only entry.  When the operation budget
+    is spent the refusal says which models were reached and never claims a mark
+    was produced.
+    """
 
     provider = ScriptedProvider(
         {
@@ -680,10 +689,12 @@ def test_an_explicit_marking_model_never_falls_back() -> None:
                 ProviderServerError("down", status_code=503),
                 ProviderServerError("down", status_code=503),
             ],
-            MODEL_B: ["{}"],
+            MODEL_C: [ProviderServerError("down", status_code=503)],
         }
     )
-    service = _service(provider, chain=CHAIN_AB)
+    service = _service(
+        provider, chain=[ModelChainEntry(model=MODEL_A), ModelChainEntry(model=MODEL_C)]
+    )
 
     with pytest.raises(AppError) as error:
         service.call(
@@ -694,17 +705,30 @@ def test_an_explicit_marking_model_never_falls_back() -> None:
         )
 
     assert error.value.code is ErrorCode.PROVIDER_UNAVAILABLE
-    assert "does not fall back" in error.value.message
-    assert provider.calls == [MODEL_A, MODEL_A]
+    assert "No model on the marking route" in error.value.message
+    assert "Nothing was marked" in error.value.message
+    assert error.value.details["attempted"] == [MODEL_A]
+    assert error.value.details["attempted_groups"] == {MODEL_A: "PRIMARY"}
+    # MODEL_C (3.8 Flash) is *earlier* on the marking route than MODEL_A, and a
+    # fallback may only move forward: it is never called after the walk started.
+    assert MODEL_C not in provider.calls
+    assert error.value.details["marking_route"] == [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    # MODEL_B is not a registered marking model and is never on the route.
     assert MODEL_B not in provider.calls
 
 
-def test_a_legacy_lite_saved_selection_is_never_walked() -> None:
-    """A saved Lite row cannot become a review request's first model.
+def test_a_lite_saved_selection_cannot_become_the_reviewer() -> None:
+    """A saved Lite row may mark, but it may not review.
 
-    The review chain is refused outright now that no model is permitted for
-    independent review, so the assertion is about what the refusal says: the Lite
-    selection is named in it, and no request is sent.
+    The secondary tier is permitted for marking only.  For the independent-review
+    capability the Lite selection is considered and refused, the refusal names it
+    with its status, and no request is sent.
     """
 
     service = _service(ScriptedProvider({}), chain=CHAIN_AB)
@@ -715,30 +739,31 @@ def test_a_legacy_lite_saved_selection_is_never_walked() -> None:
     with pytest.raises(AppError) as error:
         service.model_chain("review")
 
-    # The Lite selection is dropped before the chain is built, and the refusal
-    # names the models that were actually considered.
-    assert DISABLED_MODEL not in error.value.details["chain"]
+    # It is considered (it is a real model now), and refused for this capability.
+    assert DISABLED_MODEL in error.value.details["chain"]
+    assert f"{DISABLED_MODEL} (DISABLED)" in error.value.message
     assert MODEL_A in error.value.message
     assert "independent_review" in error.value.message
 
 
-def test_a_disabled_lite_entry_has_no_fallback_route() -> None:
-    """A Lite entry is dropped, and the remaining model is not a marking model."""
+def test_a_lite_entry_is_on_the_route_and_an_unregistered_model_is_not() -> None:
+    """The suffix no longer disqualifies a marking entry; registration does.
 
-    provider = ScriptedProvider({MODEL_B: ["{}"]})
+    A Lite id that is a registered secondary model is part of the marking route.
+    An unregistered id is refused, and refusing it must not silently substitute.
+    """
+
     service = _service(
-        provider,
+        ScriptedProvider({}),
         chain=[ModelChainEntry(model=DISABLED_MODEL), ModelChainEntry(model=MODEL_B)],
     )
 
-    with pytest.raises(AppError) as error:
-        _call(service)
+    chain = [entry.model for entry in service.model_chain("primary")]
 
-    assert error.value.code.value == "CONFIGURATION_ERROR"
-    assert provider.calls == []
-    # The Lite entry is gone; the remaining entry is refused as a marking model.
-    assert DISABLED_MODEL not in error.value.message
-    assert MODEL_B in error.value.message
+    # The secondary tier is a real marking entry now...
+    assert DISABLED_MODEL in chain
+    # ...and a model the registry does not know is never passed to the provider.
+    assert MODEL_B not in chain
 
 
 def test_a_disabled_entry_is_skipped_and_order_is_preserved() -> None:

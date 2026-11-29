@@ -7,10 +7,10 @@ fingerprint, never a key.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class QuotaWindowRead(BaseModel):
@@ -250,6 +250,31 @@ class ProjectIdentityDeclare(BaseModel):
     note: str | None = Field(default=None, max_length=200)
 
 
+class ModelRegistryRead(BaseModel):
+    """The verified five-model registry, as the fleet screen reads it.
+
+    A passthrough of ``app.core.model_registry.registry_report()`` on purpose: the
+    registry is the authority for the ids, the tiers and the order the correction
+    worker walks, and a second hand-maintained copy here could disagree with the
+    routing that actually runs.  Declaring the keys also means the payload is no
+    longer dropped by the response model, which is how a computed registry could
+    fail to reach the browser at all.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    verified_on: str
+    #: Assignable tier: a paper is created for one of these.
+    primary_models: list[dict[str, Any]] = Field(default_factory=list)
+    #: Last resort of the same route, in declared order.
+    secondary_models: list[dict[str, Any]] = Field(default_factory=list)
+    checker_models: list[dict[str, Any]] = Field(default_factory=list)
+    #: The order the correction worker walks.
+    marking_route: list[str] = Field(default_factory=list)
+    retiring: list[str] = Field(default_factory=list)
+    sources: dict[str, str] = Field(default_factory=dict)
+
+
 class FleetOverviewRead(BaseModel):
     keys_total: int
     keys_by_health: dict[str, int]
@@ -292,6 +317,12 @@ class FleetOverviewRead(BaseModel):
     #: wait for per-project quota estimates.  Empty here, never a claim that no
     #: project label exists.
     projects_detail: list[ProjectRead] = Field(default_factory=list)
+    #: The five verified models, their tiers and lifecycle, and the routing order.
+    model_registry: ModelRegistryRead | None = None
+    #: Which primary would take a new paper, and why.  ``None`` when the
+    #: scheduler report could not be produced, never an invented choice.
+    model_scheduler: dict[str, Any] | None = None
+    model_note: str | None = None
 
 
 class ModelUsageRead(BaseModel):

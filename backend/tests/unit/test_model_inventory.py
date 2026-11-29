@@ -16,8 +16,8 @@ from app.services.provider_calls import ProviderCallService
 def test_complete_inventory_is_registered_without_duplicate_ids() -> None:
     counts = inventory_counts()
 
-    assert counts["total"] == 42
-    assert len({model.key for model in MODEL_RECORDS}) == 42
+    assert counts["total"] == 43
+    assert len({model.key for model in MODEL_RECORDS}) == 43
     canonical = [model.api_model_id for model in MODEL_RECORDS if model.api_model_id]
     assert len(canonical) == len(set(canonical))
 
@@ -26,7 +26,7 @@ def test_counts_separate_registration_from_availability() -> None:
     counts = inventory_counts()
 
     assert counts["by_category"] == {
-        "TEXT_OUT": 13,
+        "TEXT_OUT": 14,
         "OTHER": 4,
         "EMBEDDING": 2,
         "AGENT": 2,
@@ -37,13 +37,13 @@ def test_counts_separate_registration_from_availability() -> None:
         "TRANSCRIPTION": 1,
         "LIVE_API": 6,
     }
-    assert counts["verified_api_ids"] == 40
+    assert counts["verified_api_ids"] == 41
     assert counts["corrected_api_ids"] == 1
     assert counts["unverified_api_ids"] == 2
     assert counts["by_availability"]["AVAILABLE"] == 0
     assert counts["by_availability"]["UNAVAILABLE"] == 4
-    assert counts["by_availability"]["NOT_TESTED"] == 38
-    assert counts["math_marking_candidates"] == 13
+    assert counts["by_availability"]["NOT_TESTED"] == 39
+    assert counts["math_marking_candidates"] == 14
 
 
 def test_unverified_records_never_carry_a_guessed_identifier() -> None:
@@ -71,7 +71,7 @@ def test_quota_snapshot_preserves_usage_above_the_supplied_limit() -> None:
     flash = next(model for model in MODEL_RECORDS if model.key == "gemini-3.6-flash")
     flash_38 = next(model for model in MODEL_RECORDS if model.key == "gemini-3.8-flash")
 
-    assert counts["quota_records"] == 42
+    assert counts["quota_records"] == 43
     assert counts["quota_records_with_usage"] == 7
     assert counts["quota_inconsistencies"] == 2
     assert flash.quota.rpm_used == 2
@@ -86,7 +86,7 @@ def test_quota_snapshot_preserves_usage_above_the_supplied_limit() -> None:
 
 
 def test_inventory_route_is_exposed_and_serialises_the_monitored_view() -> None:
-    """The registry keeps 42 records; the monitoring view shows three.
+    """The registry keeps 43 records; the monitoring view shows five.
 
     The excluded models are counted rather than deleted, so a reader can tell
     "not watched" from "never registered" and no historical row is rewritten.
@@ -99,9 +99,9 @@ def test_inventory_route_is_exposed_and_serialises_the_monitored_view() -> None:
     report = ModelInventoryRead(**inventory_report(EmptySelectionSession(), get_settings()))
 
     assert [model.api_model_id for model in report.models] == list(MONITORED_MODELS)
-    assert report.counts.total == 3
-    assert report.excluded_models == 39
-    assert len(MODEL_RECORDS) == 42
+    assert report.counts.total == 5
+    assert report.excluded_models == 38
+    assert len(MODEL_RECORDS) == 43
     assert "/api/v1/admin/providers/models/inventory" in app.openapi()["paths"]
 
 

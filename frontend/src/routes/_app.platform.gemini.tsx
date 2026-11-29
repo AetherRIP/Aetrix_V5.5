@@ -461,19 +461,23 @@ function ModelGroup({
 function RegistryModelCard({
   model,
   candidate,
-  policyDisabled,
+  group,
+  tierPosition,
 }: {
   model: RegisteredModel
   candidate: SchedulerCandidate | undefined
-  policyDisabled: boolean
+  group: 'PRIMARY' | 'SECONDARY'
+  tierPosition: number
 }) {
-  const isPrimary = model.role === 'primary'
-  const enabled = !policyDisabled
-  const eligible = candidate ? candidate.eligible : isPrimary ? model.stability === 'stable' && model.pdf_input && model.image_input && model.structured_outputs : null
+  const isPrimary = group === 'PRIMARY'
+  const enabled = model.can_mark
+  const eligible = candidate ? candidate.eligible : isPrimary
   return (
-    <article className="gem-model-card" data-group={isPrimary ? 'primary' : 'checker'}>
+    <article className="gem-model-card" data-group={isPrimary ? 'primary' : 'secondary'}>
       <header className="gem-model-card__head">
-        <span className="gem-model-card__index mono">{isPrimary ? `P${model.priority}` : 'CHECK'}</span>
+        <span className="gem-model-card__index mono">
+          {isPrimary ? `P${tierPosition}` : `S${tierPosition}`}
+        </span>
         <div>
           <h4 className="gem-model-card__name">{model.display_name}</h4>
           <span className="gem-model-card__id mono">{model.model_id}</span>
@@ -519,18 +523,18 @@ function RegistryModelCard({
         </div>
         <div>
           <dt>Enabled</dt>
-          <dd>{enabled ? 'yes' : 'no — excluded by the marking policy'}</dd>
+          <dd>{enabled ? 'yes' : 'no — not a marking model'}</dd>
         </div>
         <div>
-          <dt>{isPrimary ? 'Eligible for primary correction' : 'Independent checking only'}</dt>
+          <dt>{isPrimary ? 'Assigned to a paper' : 'Role on the route'}</dt>
           <dd>
             {isPrimary
               ? eligible === null
                 ? 'not reported'
                 : eligible
-                  ? 'yes'
+                  ? 'yes — a paper may be created for it'
                   : 'no'
-              : 'yes — never a marking fallback'}
+              : 'last resort only — never an assignment'}
           </dd>
         </div>
         <div>
@@ -644,14 +648,17 @@ function ModelArchitecture({
   sources?: Partial<Record<SelectionRole, string>> | null
   models?: CatalogueModel[]
 }) {
-  const disabled = new Set(policy?.disabled_models ?? [])
   const candidateFor = (modelId: string) =>
     scheduler?.candidates.find((candidate) => candidate.model_id === modelId)
   const displayName = (modelId: string) =>
     models?.find((model) => model.id === modelId)?.display_name ?? null
 
-  const registryPrimary = registry?.primary_models.filter((model) => model.role === 'primary') ?? []
-  const registryCheckers = registry?.checker_models ?? []
+  const registryPrimary = registry?.primary_models ?? []
+  const registrySecondary = registry?.secondary_models ?? []
+  // The route the worker walks, from the authoritative backend registry.  The
+  // policy's own chain is only a fallback for an engine that did not publish a
+  // registry, so the UI cannot invent an order the backend does not use.
+  const route = registry?.marking_route ?? policy?.route ?? policy?.primary_chain ?? []
 
   // Without the registry the engine still publishes its permitted primary chain;
   // the saved selection is added so the marking model is never hidden.
@@ -662,23 +669,21 @@ function ModelArchitecture({
         : [...(policy?.primary_chain ?? []), ...(selections?.primary ? [selections.primary] : [])],
     ),
   )
-  const selectionChecker = registry
+  const secondarySelection = registry
     ? []
-    : selections?.review
-      ? [selections.review]
-      : []
+    : (policy?.secondary_models ?? [])
 
   return (
     <div className="gem-arch">
       <ModelGroup
-        kicker="GROUP 1"
+        kicker="PRIMARY TIER"
         title="Primary correction models"
-        description="The models eligible to correct a paper. All of them live in the same group; a paper is still marked by exactly one of them, and no second entry is tried as a fallback."
+        description="A paper is assigned to one of these, highest priority first. If that model cannot produce a usable response for a recoverable provider failure, the correction worker moves to the next model on the route."
         note={
           registry
-            ? `${count(registryPrimary.length)} primary model(s) registered · verified on ${registry.verified_on}`
+            ? `${count(registryPrimary.length)} primary model(s) · verified on ${registry.verified_on}`
             : policy
-              ? `The deployed engine publishes ${count(policy.primary_chain.length)} primary model(s) in its marking chain.`
+              ? `The deployed engine publishes ${count(policy.primary_chain.length)} model(s) in its marking route.`
               : null
         }
       >
@@ -687,8 +692,9 @@ function ModelArchitecture({
               <RegistryModelCard
                 key={model.model_id}
                 model={model}
+                group="PRIMARY"
+                tierPosition={model.marking_priority ?? model.priority}
                 candidate={candidateFor(model.model_id)}
-                policyDisabled={disabled.has(model.model_id)}
               />
             ))
           : selectionPrimary.map((modelId, position) => (
@@ -698,7 +704,7 @@ function ModelArchitecture({
                 displayName={displayName(modelId)}
                 index={position + 1}
                 role="primary"
-                disabled={disabled.has(modelId)}
+                disabled={false}
                 candidate={candidateFor(modelId)}
                 source={sources?.primary}
               />
@@ -709,35 +715,42 @@ function ModelArchitecture({
       </ModelGroup>
 
       <ModelGroup
-        kicker="GROUP 2"
-        title="Independent verification model"
-        description="Used for independent checking, not as another primary correction option. It inspects criteria and evidence and reads pages blind; a disagreement is recorded for review and never replaces an award."
-        note="The checker is deliberately a different model from the marking model, and it has no marking-model fallback."
+        kicker="SECONDARY TIER"
+        title="Secondary fallback models"
+        description="Reached only after every primary model has failed a recoverable provider check. A secondary model never marks a paper that a primary could have answered, and it is never what a paper is assigned to."
+        note="A secondary model that marked a paper is not treated as an independent reading of that paper: the verification stage reads the ledger and records its reading as a prompt check rather than an independent one."
       >
-        {registryCheckers.length > 0
-          ? registryCheckers.map((model) => (
+        {registrySecondary.length > 0
+          ? registrySecondary.map((model) => (
               <RegistryModelCard
                 key={model.model_id}
                 model={model}
+                group="SECONDARY"
+                tierPosition={model.marking_priority ?? model.priority}
                 candidate={candidateFor(model.model_id)}
-                policyDisabled={disabled.has(model.model_id)}
               />
             ))
-          : selectionChecker.map((modelId) => (
+          : secondarySelection.map((modelId) => (
               <SelectionModelCard
                 key={modelId}
                 modelId={modelId}
                 displayName={displayName(modelId)}
                 role="review"
-                disabled={disabled.has(modelId)}
+                disabled={false}
                 candidate={candidateFor(modelId)}
                 source={sources?.review}
               />
             ))}
-        {registryCheckers.length === 0 && selectionChecker.length === 0 ? (
-          <p className="panel-copy">The engine did not report an independent verification model.</p>
+        {registrySecondary.length === 0 && secondarySelection.length === 0 ? (
+          <p className="panel-copy">The engine did not report a secondary fallback model.</p>
         ) : null}
       </ModelGroup>
+
+      {route.length > 0 ? (
+        <p className="gem-footnote">
+          Routing order: {route.map((modelId, position) => `${position + 1}. ${displayName(modelId) ?? modelId}`).join(' → ')}
+        </p>
+      ) : null}
     </div>
   )
 }
@@ -828,13 +841,13 @@ function OverviewTab({
                     )
                   : '—'
             }
-            note="eligible to mark; one marks a paper"
+            note="assignable; a paper is created for one of them"
           />
           <Stat
-            label="Verification models"
+            label="Secondary fallback models"
             value={
               data.model_registry
-                ? count(data.model_registry.checker_models.length)
+                ? count(data.model_registry.secondary_models.length)
                 : catalogueData
                   ? count(catalogueData.selections?.review ? 1 : 0)
                   : '—'
@@ -903,7 +916,7 @@ function OverviewTab({
           title="Model architecture"
           note={
                           data.model_registry
-                ? `${count(data.model_registry.primary_models.filter((model) => model.role === 'primary').length)} primary · ${count(data.model_registry.checker_models.length)} independent · verified ${data.model_registry.verified_on}`
+                ? `${count(data.model_registry.primary_models.length)} primary · ${count(data.model_registry.secondary_models.length)} secondary · verified ${data.model_registry.verified_on}`
                 : catalogueData
                   ? 'from the engine\u2019s marking policy and role selections'
                   : 'model roles not readable from this build'
@@ -2683,25 +2696,22 @@ function ModelsTab({
 
   const catalogue = state.data
   const policy = catalogue.marking_policy
-  const disabled = new Set(policy?.disabled_models ?? [])
-  const selectable = catalogue.models.filter(
-    (model) => model.status !== 'unsupported' && !disabled.has(model.id),
-  )
-  // The primary role is the marking role. It has one model, and the screen
-  // offers only that model rather than listing alternatives the engine refuses.
-  // The policy is advisory here: when the catalogue does not carry it, the
-  // unfiltered list is shown rather than an empty selector. What may execute is
-  // decided server-side, so an absent field can narrow nothing.
-  const markingModel = policy?.marking_model
+  const selectable = catalogue.models.filter((model) => model.status !== 'unsupported')
+  // The primary role is the assignment role: a paper may be created for any of
+  // the assignable primaries. The screen offers exactly those, from the
+  // backend's own policy — not a frontend list that could disagree with it. The
+  // policy is advisory here: when the catalogue does not carry it, the
+  // unfiltered list is shown rather than an empty selector.
+  const assignable = policy?.assignable_models ?? []
   const selectableFor = (role: SelectionRole) =>
-    role === 'primary' && markingModel
-      ? selectable.filter((model) => model.id === markingModel)
+    role === 'primary' && assignable.length > 0
+      ? selectable.filter((model) => assignable.includes(model.id))
       : selectable
   const scanned = catalogue.projects.filter((project) => project.ok).length
 
   return (
     <div className="app-stack">
-      <Panel title="Model architecture" note="three primary models, one independent checker">
+      <Panel title="Model architecture" note="three primary models, two secondary fallbacks">
         <ModelArchitecture
           policy={policy}
           selections={catalogue.selections}
@@ -2757,13 +2767,16 @@ function ModelsTab({
         <p className="gem-footnote">
           {policy?.marking_model ? (
             <>
-              Question marking runs on <code>{policy.marking_model}</code> only. No other model is
-              tried if it is unavailable, and the job records the model that actually answered.{' '}
+              Question marking is assigned to one of{' '}
+              <code>{(policy.assignable_models ?? []).join(', ') || policy.marking_model}</code>
+              , and a recoverable provider failure walks the route in order:{' '}
+              <code>{(policy.route ?? policy.primary_chain).join(' → ')}</code>. The job records
+              every attempt and the model that actually answered.{' '}
             </>
           ) : null}
-          The lightweight role is stored for extraction and classification work. The disabled
-          models {policy?.disabled_models?.join(', ') ?? ''} cannot be selected and are never a
-          fallback; their prices and historical usage remain readable.
+          The secondary tier answers only after every primary has failed. It is never what a paper
+          is assigned to, and a secondary that marked a paper is not reported as an independent
+          reading of it.
         </p>
       </Panel>
 

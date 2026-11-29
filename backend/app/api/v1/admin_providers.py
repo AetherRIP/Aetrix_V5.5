@@ -513,7 +513,7 @@ def usage(
                 since, settings.quota.daily_reset_timezone
             )
         ],
-        # The three-model monitoring view.  ``excluded_requests`` is what keeps
+        # The five-model monitoring view.  ``excluded_requests`` is what keeps
         # this table reconcilable with the unfiltered daily totals beside it.
         by_model=[
             ModelUsageRead(**row)
@@ -605,7 +605,7 @@ def models(
 ) -> ModelCatalogueRead:
     """What the registered credentials can actually reach, read live.
 
-    The payload is restricted to the three monitored models so no table or
+    The payload is restricted to the five monitored models so no table or
     selector on the monitoring screen can offer a fourth.  The restriction is
     applied to this *response*, not to :func:`discover_catalogue`, because
     selection still has to validate against the full list Google returned; the
@@ -618,7 +618,7 @@ def models(
     excluded = len(listed) - len(shown)
     payload["models"] = shown
     payload["note"] = (
-        f"{payload['note']} This view lists the three monitored models only; "
+        f"{payload['note']} This view lists the five monitored models only; "
         f"{excluded} other model(s) returned by models.list are excluded from "
         "it. Exclusion here is a monitoring decision and does not change any "
         "execution permission."

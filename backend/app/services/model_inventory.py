@@ -459,6 +459,21 @@ MODEL_RECORDS: tuple[ModelRecord, ...] = (
         quota=_q(5, 250_000, 20, rpm_used=2, tpm_used=5_420, rpd_used=23),
     ),
     _text(
+        "Gemini 4 Hydrogen",
+        "gemini-4-hydrogen",
+        family="Gemini 4",
+        version="4",
+        lifecycle="STABLE",
+        # The operator's AI Studio snapshot does not contain this model, so no
+        # rate limit is recorded for it: an absent figure is reported as absent,
+        # never copied from a sibling generation.
+        quota=_q(),
+        limitations=(
+            "Not present in the operator's 2026-11-10 AI Studio snapshot, so no "
+            "rate limit or usage figure is recorded for it.",
+        ),
+    ),
+    _text(
         "Gemini 2.5 Flash",
         "gemini-2.5-flash",
         family="Gemini 2.5",
@@ -986,7 +1001,7 @@ def inventory_counts(models: tuple[ModelRecord, ...] = MODEL_RECORDS) -> dict[st
 
 
 def monitored_records() -> tuple[ModelRecord, ...]:
-    """The registered records in the three-model monitoring view.
+    """The registered records in the five-model monitoring view.
 
     The registry itself keeps every model it has ever described: removing a
     record would rewrite the operator's inventory and lose the reason a model is

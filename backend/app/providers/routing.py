@@ -75,6 +75,32 @@ _SAFETY_FINISH_REASONS = frozenset(
     {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
 )
 
+#: Phrases that identify a *shared* allowance rather than one model's own.
+#:
+#: Google's 429 reasons name the metric or the scope they refused.  When the
+#: reason says the allowance is project-wide (or a billing/quota ceiling), a
+#: different model shares it, so walking the marking route would be an attempt to
+#: evade the refusal dressed as a model fallback.  When the reason names only one
+#: model's own allowance, another model has a separate allowance and may be tried.
+#: A refusal Aetrix cannot read is not project-scoped by default: the per-model
+#: allowance is the common case, and key rotation is never used either way.
+_PROJECT_SCOPED_QUOTA = (
+    "per project",
+    "project-level",
+    "project level",
+    "per_project",
+    "billing",
+    "free tier requests per project",
+)
+
+
+def quota_is_project_scoped(provider_message: str | None) -> bool:
+    """Whether a quota refusal describes a shared, project-level allowance."""
+
+    text = str(provider_message or "").lower()
+    return any(marker in text for marker in _PROJECT_SCOPED_QUOTA)
+
+
 #: How many times a transient failure may be retried on the same model.  One.
 #: This is the ceiling, not a default: a per-model attempt budget or a chain of
 #: four models cannot raise it, because the only thing a second retry of a 503
@@ -137,6 +163,7 @@ def decide(
     attempts_allowed: int,
     next_model_available: bool,
     other_credential_available: bool,
+    quota_project_scoped: bool = False,
 ) -> RoutingAction:
     """The routing decision for one failed attempt.
 
@@ -167,8 +194,13 @@ def decide(
         # Never another key.  Regardless of whether the spare credential has its
         # own Aetrix pool, Aetrix cannot establish that it bills a different
         # Google project; leasing it would be quota evasion dressed as recovery.
-        # A different *model* is a separate allowance only when the chain has one,
-        # which production marking does not.
+        #
+        # A different *model* is a separate allowance only when the provider said
+        # the exhausted one was that model's own.  A project-scoped refusal is
+        # shared by every model on the project, so walking the route would only
+        # spend the remaining allowance learning the same thing: it stops.
+        if quota_project_scoped:
+            return RoutingAction.STOP
         return RoutingAction.NEXT_MODEL if next_model_available else RoutingAction.STOP
 
     if kind in (
@@ -205,4 +237,5 @@ __all__ = [
     "classify_failure",
     "decide",
     "is_stop",
+    "quota_is_project_scoped",
 ]

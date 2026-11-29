@@ -221,6 +221,35 @@ class JobReviewDecisionRead(BaseModel):
     created_at: datetime
 
 
+class JobModelAttemptRead(BaseModel):
+    """One marking attempt for a job, in the order it was made.
+
+    ``group`` is the marking tier the model belongs to, read from the verified
+    registry rather than stored twice: ``PRIMARY`` (assignable), ``SECONDARY``
+    (last resort of the route) or ``UNKNOWN`` for a row written before the route
+    existed.  A failed attempt is reported as a failure; nothing here claims a
+    paper was marked.
+    """
+
+    model: str
+    group: str
+    #: Masked identifier of the Aetrix pool that issued the request. Never a key.
+    credential_ref: str | None = None
+    role: str | None = None
+    chain_position: int | None = None
+    attempt_index: int | None = None
+    success: bool
+    routing_decision: str | None = None
+    error_category: str | None = None
+    provider_code: str | None = None
+    http_status: int | None = None
+    latency_ms: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    created_at: datetime
+
+
 class JobDetailRead(JobRead):
     events: list[JobEventRead] = Field(default_factory=list)
     submission: JobSubmissionRead | None = None
@@ -229,6 +258,8 @@ class JobDetailRead(JobRead):
     provider_call: JobProviderCallRead | None = None
     review_decisions: list[JobReviewDecisionRead] = Field(default_factory=list)
     review_reasons: list[str] = Field(default_factory=list)
+    #: Every marking attempt recorded for this job, including fallbacks.
+    model_attempts: list[JobModelAttemptRead] = Field(default_factory=list)
 
 
 class ProviderHealthRead(BaseModel):

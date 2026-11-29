@@ -1,21 +1,27 @@
 """Role-specific model permissions, including the routing gate.
 
-Marking is one capability with one model.  Transcription and independent review
-are separate capabilities, granted to the designated review model:
+Marking is one capability with a five-model route: three primaries that a paper
+may be assigned to, and two secondaries that may only answer a recoverable
+fallback.  Transcription and independent review are separate capabilities:
 
-===================  =========  =============  ==================
-Model                Marking    Transcription  Independent review
-===================  =========  =============  ==================
-gemini-2.5-flash     DISABLED   ENABLED        ENABLED
-gemini-3.6-flash     ENABLED    RESERVED       RESERVED
-gemini-3.5-flash-lite DISABLED  RESERVED       DISABLED
-gemini-3.1-flash-lite DISABLED  RESERVED       DISABLED
-===================  =========  =============  ==================
+=====================  =========  =============  ==================
+Model                  Marking    Transcription  Independent review
+=====================  =========  =============  ==================
+gemini-2.5-flash       DISABLED   DISABLED       DISABLED
+gemini-4-hydrogen      ENABLED    RESERVED       RESERVED
+gemini-3.8-flash       ENABLED    RESERVED       RESERVED
+gemini-3.6-flash       ENABLED    RESERVED       RESERVED
+gemini-3.5-flash-lite  ENABLED    RESERVED       ENABLED
+gemini-3.1-flash-lite  ENABLED    ENABLED        DISABLED
+=====================  =========  =============  ==================
 
 "Reserved" is not "enabled": a reserved model may be *named* for a role so it
 can be switched on after validation, and it may never execute until the
-permission itself changes.  The marking model holds no specialist grant because a
-reading taken by the marking model is not an independent one.
+permission itself changes.  The two secondaries are permitted to mark, but only
+as the last resort of the route: a secondary is refused as a paper's assignment,
+and a secondary that marked a paper is not an independent reading of it (the
+independence decision is made from the usage ledger at verification time, not
+from this table).
 
 These tests pin the table, the configuration gate that keeps a reserved role from
 executing, the routing boundary that refuses a chain of unpermitted models, and
@@ -27,8 +33,10 @@ from __future__ import annotations
 import pytest
 from app.core.config import ProviderSettings
 from app.core.marking_policy import (
-    DISABLED_MARKING_MODELS,
+    MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
+    SECONDARY_MARKING_MODELS,
+    assignment_problem,
     is_production_marking_model,
     marking_model_problem,
 )
@@ -48,7 +56,10 @@ from app.core.model_permissions import (
 )
 from pydantic import ValidationError
 
-FLASH = PRODUCTION_MARKING_MODEL
+#: The highest priority primary: what an unconfigured deployment marks with.
+DEFAULT = PRODUCTION_MARKING_MODEL
+#: The previous-generation Flash: still a primary, no longer the default.
+FLASH = "gemini-3.6-flash"
 #: The designated review model: the second examiner and the blind reader.
 FLASH_REVIEW = "gemini-2.5-flash"
 FLASH_LITE_35 = "gemini-3.5-flash-lite"
@@ -58,6 +69,8 @@ HYDROGEN = "gemini-4-hydrogen"
 FLASH_38 = "gemini-3.8-flash"
 #: The three verified primary marking models, in declared priority order.
 PRIMARIES = (HYDROGEN, FLASH_38, FLASH)
+#: The two secondary marking models: the last resort of the same route.
+SECONDARIES = (FLASH_LITE_35, FLASH_LITE_31)
 
 
 # -- the agreed table --------------------------------------------------------
@@ -76,8 +89,9 @@ def test_the_permission_matrix_matches_the_agreed_policy() -> None:
             is PermissionStatus.RESERVED
         )
 
-    # The two checkers each hold exactly one specialist role, and neither marks.
-    assert permission_for(FLASH_LITE_31, AICapability.MARKING) is PermissionStatus.DISABLED
+    # The two secondaries each hold one specialist role *and* may mark -- but only
+    # as the last resort of the route, never as an assignment (see below).
+    assert permission_for(FLASH_LITE_31, AICapability.MARKING) is PermissionStatus.ENABLED
     assert (
         permission_for(FLASH_LITE_31, AICapability.TRANSCRIPTION)
         is PermissionStatus.ENABLED
@@ -87,7 +101,7 @@ def test_the_permission_matrix_matches_the_agreed_policy() -> None:
         is PermissionStatus.DISABLED
     )
 
-    assert permission_for(FLASH_LITE_35, AICapability.MARKING) is PermissionStatus.DISABLED
+    assert permission_for(FLASH_LITE_35, AICapability.MARKING) is PermissionStatus.ENABLED
     assert (
         permission_for(FLASH_LITE_35, AICapability.INDEPENDENT_REVIEW)
         is PermissionStatus.ENABLED
@@ -127,46 +141,46 @@ def test_exactly_one_model_is_permitted_for_blind_transcription() -> None:
 # -- marking stays exactly as it was ----------------------------------------
 
 
-def test_gemini_3_5_flash_lite_cannot_perform_marking() -> None:
-    assert not is_production_marking_model(FLASH_LITE_35)
-    assert marking_model_problem(FLASH_LITE_35) is not None
-    assert permission_problem(FLASH_LITE_35, AICapability.MARKING) is not None
-    assert not is_permitted(FLASH_LITE_35, AICapability.MARKING)
+@pytest.mark.parametrize("model", SECONDARIES)
+def test_a_secondary_may_mark_but_is_never_an_assignment(model: str) -> None:
+    """The tier is permitted to mark and refused as the paper's assignment."""
+
+    assert permission_for(model, AICapability.MARKING) is PermissionStatus.ENABLED
+    assert is_permitted(model, AICapability.MARKING)
+    assert marking_model_problem(model) is None
+    # It is a real marking model...
+    assert not is_production_marking_model(model)
+    # ...and it can never be what a job is created for.
+    problem = assignment_problem(model)
+    assert problem is not None
+    assert "secondary" in problem
+    assert HYDROGEN in problem
 
     with pytest.raises(ValidationError) as error:
-        ProviderSettings(model_primary=FLASH_LITE_35)
+        ProviderSettings(model_primary=model)
 
-    assert FLASH_LITE_35 in str(error.value)
-    assert FLASH in str(error.value)
-
-
-def test_gemini_3_1_flash_lite_cannot_perform_marking() -> None:
-    assert not is_production_marking_model(FLASH_LITE_31)
-    assert marking_model_problem(FLASH_LITE_31) is not None
-    assert permission_problem(FLASH_LITE_31, AICapability.MARKING) is not None
-    assert not is_permitted(FLASH_LITE_31, AICapability.MARKING)
-
-    with pytest.raises(ValidationError) as error:
-        ProviderSettings(model_primary=FLASH_LITE_31)
-
-    assert FLASH_LITE_31 in str(error.value)
-    assert FLASH in str(error.value)
+    assert model in str(error.value)
 
 
-def test_production_marking_continues_to_use_gemini_3_6_flash_only() -> None:
+def test_the_default_marking_route_is_five_models_in_declared_order() -> None:
+    """Three primaries then two secondaries: the owner's architecture."""
+
     settings = ProviderSettings()
     enabled_primary = [
         entry.model for entry in settings.model_chains["primary"] if entry.enabled
     ]
 
-    assert settings.model_primary == FLASH
-    assert enabled_primary == [FLASH]
-    assert set(DISABLED_MARKING_MODELS) == {FLASH_LITE_35, FLASH_LITE_31}
+    assert enabled_primary == [*PRIMARIES, *SECONDARIES]
+    assert list(MARKING_MODELS) == [*PRIMARIES, *SECONDARIES]
+    # The route starts at the highest priority primary, not at the third.
+    assert settings.model_primary == HYDROGEN
+    assert list(SECONDARY_MARKING_MODELS) == list(SECONDARIES)
 
-    for model in sorted(DISABLED_MARKING_MODELS):
+    for model in SECONDARIES:
         with pytest.raises(ValidationError):
             ProviderSettings(model_primary=model)
-        assert permission_problem(model, AICapability.MARKING) is not None
+        assert assignment_problem(model) is not None
+        assert marking_model_problem(model) is None
 
 
 # -- reserved roles cannot execute -----------------------------------------
@@ -181,16 +195,17 @@ def test_a_checker_is_named_for_its_own_role_and_never_for_marking() -> None:
     assert not is_permitted(FLASH_LITE_35, AICapability.TRANSCRIPTION)
     assert is_permitted(FLASH_LITE_35, AICapability.INDEPENDENT_REVIEW)
 
-    # A checker never marks, however permissive its other role is.
+    # A checker may also mark, but only as a fallback; it is never assigned.
     for lite in (FLASH_LITE_35, FLASH_LITE_31):
-        assert permission_problem(lite, AICapability.MARKING) is not None
+        assert permission_problem(lite, AICapability.MARKING) is None
+        assert assignment_problem(lite) is not None
         with pytest.raises(ValidationError):
             ProviderSettings(model_primary=lite)
 
     enabled_primary = [
         entry.model for entry in ProviderSettings().model_chains["primary"] if entry.enabled
     ]
-    assert enabled_primary == [FLASH]
+    assert enabled_primary == [*PRIMARIES, *SECONDARIES]
 
 
 def test_the_marking_model_may_be_named_for_a_specialist_role_but_not_enabled() -> None:
@@ -332,20 +347,19 @@ def test_a_chain_of_unpermitted_models_produces_an_actionable_refusal() -> None:
 def test_the_policy_report_separates_active_reserved_and_disabled() -> None:
     report = model_permission_report()
 
-    assert report["marking_model"] == FLASH
-    assert report["marking_models"] == list(PRIMARIES)
+    assert report["marking_model"] == DEFAULT
+    assert report["marking_models"] == list(MARKING_MODELS)
+    assert report["primary_marking_models"] == list(PRIMARIES)
     assert report["specialist_roles_implemented"] is True
-    assert "primary models" in report["note"]
+    assert "five-model route" in report["note"]
     assert report["role_capabilities"]["review"] == "independent_review"
     assert report["purpose_capabilities"]["transcription"] == "transcription"
 
-    # Three models may mark; nothing else may, and the pool is not a fallback.
-    assert report["permitted"]["marking"] == list(PRIMARIES)
+    # Five models may mark, in route order; nothing else may.
+    assert report["permitted"]["marking"] == [*PRIMARIES, *SECONDARIES]
     assert report["reserved"]["marking"] == []
     assert report["disabled"]["marking"] == [
         FLASH_REVIEW,
-        FLASH_LITE_35,
-        FLASH_LITE_31,
         PRO_PREVIEW,
     ]
 
