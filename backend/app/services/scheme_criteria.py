@@ -19,7 +19,6 @@ marking that skips :func:`app.correction.scheme_criteria.criteria_readiness`.
 from __future__ import annotations
 
 import hashlib
-import threading
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -57,6 +56,7 @@ from ..db.session import get_session_factory
 from ..documents.batch_runner import (
     BatchExecution,
     BatchOutcome,
+    extraction_acquire_lock,
     extraction_limiter,
     payload_from,
     run_batch_plan,
@@ -935,7 +935,7 @@ class SchemeCriteriaService:
         settings = self.settings
         provider = self.provider_calls.provider
         registry = self.registry
-        acquire_lock = threading.Lock()
+        acquire_lock = extraction_acquire_lock()
 
         def execute(batch: PlannedBatch) -> BatchExecution:
             inputs = self._batch_inputs(plan, batch, blueprint)

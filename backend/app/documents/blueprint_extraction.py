@@ -17,7 +17,6 @@ draft that looks complete.
 
 from __future__ import annotations
 
-import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -42,6 +41,7 @@ from ..storage.base import Storage
 from .batch_runner import (
     BatchExecution,
     BatchOutcome,
+    extraction_acquire_lock,
     extraction_limiter,
     run_batch_plan,
 )
@@ -332,7 +332,7 @@ class BlueprintExtractionService:
         settings = self.settings
         provider = self.provider_calls.provider
         registry = self.registry
-        acquire_lock = threading.Lock()
+        acquire_lock = extraction_acquire_lock()
 
         def execute(batch: PlannedBatch) -> BatchExecution:
             inputs = self._batch_inputs(plan, batch)

@@ -288,21 +288,3 @@ class DocumentService:
                 ) from error
         return images
 
-
-def pages_without_text_beyond(
-    pages: list[tuple[DocumentPage, bytes]], cap: int
-) -> list[int]:
-    """Pages past *cap* that carry no text layer, so would contribute nothing.
-
-    Extraction sends the first ``cap`` pages as images and every later page as
-    text.  A scanned page has no text layer, so a page past the cap that is not
-    sent as an image reaches the model as an empty string: its mark points would
-    simply be missing from the transcription.  Callers refuse the document
-    instead of transcribing a paper with a silent hole in it.
-    """
-
-    return [
-        int(page.page_index)
-        for index, (page, _image) in enumerate(pages)
-        if index >= cap and not (page.text_excerpt or "").strip()
-    ]

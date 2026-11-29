@@ -54,6 +54,18 @@ RETRYABLE_FAILURES = frozenset(
 _GLOBAL_LIMITERS: dict[int, threading.BoundedSemaphore] = {}
 _GLOBAL_LIMITERS_LOCK = threading.Lock()
 
+#: One lease lock for every extraction in this process.  Quota is counted in the
+#: database, but two threads can read the same count before either reservation
+#: commits; sharing the lock across extractions closes that window, not only the
+#: window inside one document's batches.
+_EXTRACTION_ACQUIRE_LOCK = threading.Lock()
+
+
+def extraction_acquire_lock() -> threading.Lock:
+    """The process-wide lock that makes a lease's read-and-reserve atomic."""
+
+    return _EXTRACTION_ACQUIRE_LOCK
+
 
 def extraction_limiter(max_parallel: int) -> threading.BoundedSemaphore:
     """The process-wide limiter for this deployment's configured ceiling.
