@@ -947,6 +947,29 @@ function OverviewTab({
           {data.model_scheduler ? (
             <p className="gem-footnote">Scheduler: {data.model_scheduler.reason}</p>
           ) : null}
+          {data.request_policy ? (
+            <p className="gem-footnote">
+              Request ceiling:{' '}
+              <strong>{data.request_policy.max_requests_per_operation}</strong> real provider
+              requests per correction operation — one for each of the{' '}
+              {data.request_policy.route_length} models on the route, then{' '}
+              {data.request_policy.transient_retries_per_operation} transient retry
+              {data.request_policy.transient_retries_per_operation === 1 ? '' : 's'} that cannot
+              displace a model's first attempt. A retry is refused when it would spend a request
+              a remaining model still needs.
+              {data.request_policy.degraded ? (
+                <>
+                  {' '}
+                  <strong>DEGRADED:</strong> {data.request_policy.degraded_reason}
+                </>
+              ) : null}
+            </p>
+          ) : (
+            <p className="gem-footnote">
+              The deployed engine does not report its request ceiling in this response, so how far
+              a fallback can reach cannot be stated here.
+            </p>
+          )}
           <p className="gem-footnote">
             {data.model_note ?? ''} Google records free-tier content as used to improve its products for every
             model above, so an identifiable student script must not be sent to the free tier.

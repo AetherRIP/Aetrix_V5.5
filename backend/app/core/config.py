@@ -13,6 +13,7 @@ point of use.
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 from enum import StrEnum
@@ -486,9 +487,10 @@ class ProviderSettings(BaseModel):
     max_attempts: int = Field(default=4, ge=1, le=8)
     thinking_budget: int = Field(default=0, ge=0)
     retry_backoff_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
-    #: Retries allowed for a transient (5xx/network) failure on one model.  One,
-    #: and it cannot be raised past one: a second retry of an overloaded model
-    #: is the same request against the same project allowance.
+    #: Transient retries allowed across one logical operation -- not per model.
+    #: One, and it cannot be raised past one: a second retry of an overloaded
+    #: model is the same request against the same project allowance, and every
+    #: model behind it would go untried while the retry is spent.
     transient_retries: int = Field(default=1, ge=0, le=1)
     #: Ceiling for one backoff wait, including an honoured ``Retry-After``.
     retry_max_backoff_seconds: float = Field(default=8.0, ge=0.0, le=60.0)
@@ -496,8 +498,12 @@ class ProviderSettings(BaseModel):
     retry_jitter: float = Field(default=0.5, ge=0.0, le=1.0)
     #: The hard ceiling on real HTTP requests one logical operation may send,
     #: across every model in its chain.  Attempt budgets multiply inside a chain;
-    #: this is the number that does not.
-    max_requests_per_operation: int = Field(default=3, ge=1, le=8)
+    #: this is the number that does not.  Six is the declared ceiling: one
+    #: request for each of the five marking models, plus one transient retry.
+    #: A lower value cannot silently truncate the route -- ``_marking_route_
+    #: capacity`` warns at boot and the fleet overview reports the deployment as
+    #: degraded -- but six is the value that lets a fallback reach the Lite tier.
+    max_requests_per_operation: int = Field(default=6, ge=1, le=8)
     #: Consecutive transient failures for one (provider, model) that open the
     #: breaker.  A 5xx is a property of the model, not of one key.
     circuit_breaker_threshold: int = Field(default=3, ge=1, le=20)
@@ -623,6 +629,38 @@ class ProviderSettings(BaseModel):
                     f"{field_name} is {value!r}, which is not permitted for "
                     f"{check.value}. {permission_problem(value, check)}"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _marking_route_capacity(self) -> ProviderSettings:
+        """Say out loud when the request ceiling can only run part of the route.
+
+        Five models each get one opportunity and the operation gets one further
+        transient retry, so six requests is the declared ceiling.  A deployment
+        configured lower than the number of enabled route entries would stop
+        mid-route with an eligible model never tried.  That is a real reduction
+        in capability, so it is logged at boot and reported to administrators as
+        degraded -- it must not masquerade as a fully available five-model route.
+        """
+
+        capacity = len(
+            [
+                entry
+                for entry in (self.model_chains.get("primary") or [])
+                if entry.enabled
+            ]
+        )
+        budget = self.max_requests_per_operation
+        if capacity and budget < capacity:
+            logging.getLogger(__name__).warning(
+                "DEGRADED ROUTING: AETRIX_PROVIDER__MAX_REQUESTS_PER_OPERATION=%s "
+                "is below the %s models enabled on the marking route, so a "
+                "fallback can stop with an eligible model unreached. The "
+                "declared ceiling is %s (one request per model plus one retry).",
+                budget,
+                capacity,
+                capacity + 1,
+            )
         return self
 
     @field_validator("transcription_model", "independent_review_model", mode="before")

@@ -252,7 +252,25 @@ export type FleetOverview = {
   model_registry?: ModelRegistryReport
   /** Which primary would take a new paper, and why. */
   model_scheduler?: ModelSchedulerReport
+  /** The effective request ceiling of one correction operation. */
+  request_policy?: RequestPolicy
   model_note?: string | null
+}
+
+/**
+ * What one correction operation may spend on provider requests, and whether
+ * that ceiling can still run every model on the marking route.  ``degraded`` is
+ * stated by the server: the page never infers it, and never presents a truncated
+ * route as a fully available one.
+ */
+export type RequestPolicy = {
+  max_requests_per_operation: number
+  route_models: string[]
+  route_length: number
+  transient_retries_per_operation: number
+  maximum_requests_per_operation: number
+  degraded: boolean
+  degraded_reason: string | null
 }
 
 export type RecentProviderCall = {

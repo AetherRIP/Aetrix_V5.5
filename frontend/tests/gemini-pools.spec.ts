@@ -190,7 +190,86 @@ const OVERVIEW = {
     enabled: true,
     would_choose: 'gemini-4-hydrogen',
     reason: 'gemini-4-hydrogen chosen with 0 paper(s) in flight.',
-    candidates: [],
+    // One candidate per registered model, exactly as the engine reports them:
+    // eligibility is the scheduler's opinion, not a provider verification.
+    candidates: [
+      {
+        model_id: 'gemini-4-hydrogen',
+        healthy_credentials: 1,
+        in_flight: 0,
+        requests_today: 7,
+        daily_budget: 20,
+        remaining_budget: 13,
+        failures_recent: 0,
+        successes_recent: 1,
+        mean_latency_ms: 1840,
+        eligible: true,
+        reason: 'chosen with 0 paper(s) in flight.',
+      },
+      {
+        model_id: 'gemini-3.8-flash',
+        healthy_credentials: 1,
+        in_flight: 0,
+        requests_today: 3,
+        daily_budget: 20,
+        remaining_budget: 16,
+        failures_recent: 4,
+        successes_recent: 0,
+        mean_latency_ms: null,
+        eligible: false,
+        reason: 'the recent calls for this model all failed.',
+      },
+      {
+        model_id: 'gemini-3.6-flash',
+        healthy_credentials: 1,
+        in_flight: 0,
+        requests_today: 20,
+        daily_budget: 20,
+        remaining_budget: 0,
+        failures_recent: 0,
+        successes_recent: 2,
+        mean_latency_ms: 2100,
+        eligible: false,
+        reason: "today's declared request budget is spent.",
+      },
+      {
+        model_id: 'gemini-3.5-flash-lite',
+        healthy_credentials: 3,
+        in_flight: 0,
+        requests_today: 0,
+        daily_budget: 500,
+        remaining_budget: 500,
+        failures_recent: 0,
+        successes_recent: 0,
+        mean_latency_ms: null,
+        eligible: false,
+        reason: 'secondary tier: never an assignment.',
+      },
+      {
+        model_id: 'gemini-3.1-flash-lite',
+        healthy_credentials: 3,
+        in_flight: 0,
+        requests_today: 0,
+        daily_budget: 500,
+        remaining_budget: 500,
+        failures_recent: 0,
+        successes_recent: 0,
+        mean_latency_ms: null,
+        eligible: false,
+        reason: 'secondary tier: never an assignment.',
+      },
+    ],
+  },
+  // What one correction operation may spend: one request per model, then one
+  // retry.  The page states it rather than leaving the ceiling to be guessed.
+  request_policy: {
+    max_requests_per_operation: 6,
+    route_models: [...PRIMARY, ...SECONDARY].map((model) => model.model_id),
+    route_length: 5,
+    transient_retries_per_operation: 1,
+    maximum_requests_per_operation: 6,
+    degraded: false,
+    degraded_reason: null,
   },
 }
 
@@ -288,6 +367,49 @@ async function open(page: Page) {
     const empty = { items: [], total: 0, unread: 0, read: 0, has_more: false }
 
     if (url.includes('/admin/providers/keys')) return json({ items: [KEY_A, KEY_B, KEY_C], total: 3, limit: 200, offset: 0 })
+    // The Projects tab reads the labelled rows, then groups the key list under
+    // each label.  Two keys in one label stay two pools.
+    if (url.includes('/admin/providers/projects'))
+      return json([
+        {
+          project_id: 'shared-project',
+          verification: 'PROJECT_IDENTITY_UNVERIFIED',
+          verified: false,
+          project_number: null,
+          google_last_attempt_at: null,
+          google_quota_last_synced_at: null,
+          google_quota_stale: false,
+          keys: 2,
+          pools: 2,
+          routable_keys: 1,
+          healthy: 1,
+          disabled: 0,
+          invalid: 1,
+          estimates: [],
+          quotas: [],
+          runs: [],
+          cooldown_until: null,
+        },
+        {
+          project_id: 'other-project',
+          verification: 'PROJECT_IDENTITY_UNVERIFIED',
+          verified: false,
+          project_number: null,
+          google_last_attempt_at: null,
+          google_quota_last_synced_at: null,
+          google_quota_stale: false,
+          keys: 1,
+          pools: 1,
+          routable_keys: 1,
+          healthy: 1,
+          disabled: 0,
+          invalid: 0,
+          estimates: [],
+          quotas: [],
+          runs: [],
+          cooldown_until: null,
+        },
+      ])
     if (url.includes('/admin/providers/overview')) return json(OVERVIEW)
     if (url.includes('/admin/providers/models')) return json(MODELS)
     if (url.includes('/admin/providers/alerts')) return json([])
@@ -362,14 +484,28 @@ test.describe('gemini fleet pools and model architecture', () => {
     // A secondary is a last resort, never presented as a primary assignment.
     await expect(primary.getByText('gemini-3.5-flash-lite')).toHaveCount(0)
     await expect(primary.getByText('gemini-3.1-flash-lite')).toHaveCount(0)
-    await expect(secondary.getByText('never an assignment')).toBeVisible()
+    await expect(secondary.getByText('never an assignment').first()).toBeVisible()
+  })
+
+  test('the effective request ceiling is stated on the page', async ({ page }) => {
+    await open(page)
+
+    const policy = page.getByText(/Request ceiling:/).first()
+    await expect(policy).toBeVisible()
+    await expect(policy).toContainText('6')
+    await expect(policy).toContainText('per correction operation')
+    await expect(policy).toContainText('5 models on the route')
+    // A healthy ceiling is not labelled degraded.
+    await expect(policy).not.toContainText('DEGRADED')
   })
 
   test('configured eligibility is not presented as verified provider availability', async ({ page }) => {
     await open(page)
 
     const primary = page.getByRole('region', { name: 'Primary correction models' })
-    await expect(primary.getByText('configured eligibility, not a verified capability')).toBeVisible()
+    await expect(
+      primary.getByText('configured eligibility, not a verified capability').first(),
+    ).toBeVisible()
     await expect(primary.getByText(/provider availability UNKNOWN/).first()).toBeVisible()
   })
 

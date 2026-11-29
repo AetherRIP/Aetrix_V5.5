@@ -182,6 +182,45 @@ function detailFor(job: MockJob) {
           },
         ]
       : [],
+    // The engine records which model each attempt used and which pool paid for
+    // it.  The queue's detail must show those rows, not a summary invented here.
+    primary_model: isReview ? 'gemini-4-hydrogen' : null,
+    model_attempts: isReview
+      ? [
+          {
+            model: 'gemini-4-hydrogen',
+            group: 'PRIMARY',
+            credential_ref: 'fab8e04a',
+            success: false,
+            routing_decision: 'NEXT_MODEL',
+            error_class: 'ProviderServerError',
+            error_category: 'provider_server',
+            provider_code: 'UNAVAILABLE',
+            provider_message: 'This model is currently experiencing high demand.',
+            http_status: 503,
+            latency_ms: 54577,
+            input_tokens: null,
+            output_tokens: null,
+            created_at: UPDATED,
+          },
+          {
+            model: 'gemini-3.8-flash',
+            group: 'PRIMARY',
+            credential_ref: 'fab8e04a',
+            success: true,
+            routing_decision: 'SUCCESS',
+            error_class: null,
+            error_category: null,
+            provider_code: null,
+            provider_message: null,
+            http_status: 200,
+            latency_ms: 1840,
+            input_tokens: 1200,
+            output_tokens: 220,
+            created_at: UPDATED,
+          },
+        ]
+      : [],
     provider_call: isReview
       ? {
           provider: 'google',
@@ -381,6 +420,45 @@ test.describe('correction job actions', () => {
         .locator('.app-chip')
         .filter({ hasText: 'CANCELLED' }),
     ).toBeVisible()
+  })
+
+  test('the attempt history opens by mouse and by keyboard and survives a reload', async ({
+    page,
+  }) => {
+    await openQueue(page)
+
+    // Mouse: an ordinary pointer click on the row's Detail button.
+    await jobRow(page, REVIEW_ID).getByRole('button', { name: 'Detail' }).click()
+
+    const detail = page.getByRole('dialog', { name: 'Job detail' })
+    await expect(detail).toBeVisible()
+    await expect(
+      detail.getByRole('heading', { name: /Correction model attempts/ }),
+    ).toBeVisible()
+    await expect(detail.getByText('Assigned model:')).toBeVisible()
+    await expect(detail.getByText('gemini-4-hydrogen', { exact: true }).first()).toBeVisible()
+    // The masked pool, the routing decision and the latency are the stored
+    // values, so a fallback cannot be shown as if the assignment had answered.
+    await expect(detail.getByText('fab8e04a').first()).toBeVisible()
+    await expect(detail.getByText('moved to the next model on the route')).toBeVisible()
+    await expect(detail.getByText('54577 ms')).toBeVisible()
+
+    await detail.getByRole('button', { name: 'Close' }).click()
+    await expect(detail).toBeHidden()
+
+    // The rows come from the engine, so they are still there after a reload.
+    await page.reload({ waitUntil: 'load' })
+    await expect(page.getByRole('region', { name: 'Correction jobs' })).toBeVisible({
+      timeout: 30_000,
+    })
+
+    // Keyboard: focus the button and press Enter.  No pointer involved.
+    await jobRow(page, REVIEW_ID).getByRole('button', { name: 'Detail' }).focus()
+    await page.keyboard.press('Enter')
+
+    const reopened = page.getByRole('dialog', { name: 'Job detail' })
+    await expect(reopened).toBeVisible()
+    await expect(reopened.getByText('moved to the next model on the route')).toBeVisible()
   })
 
   test('Retry is enabled only for failed or suspended jobs and explains the refusal', async ({
