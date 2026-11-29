@@ -602,11 +602,21 @@ class ResultsService:
                 },
             )
 
+        existing = self.session.scalar(
+            select(JobApproval).where(JobApproval.job_id == job.id)
+        )
+        if existing is not None:
+            # An approval that already exists is returned as stored: historical
+            # approvals are never re-litigated or rewritten by a later check.
+            return self._build(job)
+
         # Criterion verification is re-checked from the stored records, not from
         # the transient review flag.  A paper marked while the page-anchored
         # stage was required may not be approved while an award has no ``PASS``:
         # a failed, unverifiable, not-run or absent verdict all block, and none
-        # of them can be cleared by another question's success.
+        # of them can be cleared by another question's success.  It sits after
+        # the stored-approval return so an approval that already exists keeps its
+        # recorded decision rather than being refused by a later check.
         criterion_block = criterion_adjudication.approval_block(
             rows,
             verification_completeness.records_from_rows(
@@ -625,14 +635,6 @@ class ResultsService:
                     "reasons": list(criterion_block.reasons)[:20],
                 },
             )
-
-        existing = self.session.scalar(
-            select(JobApproval).where(JobApproval.job_id == job.id)
-        )
-        if existing is not None:
-            # An approval that already exists is returned as stored: historical
-            # approvals are never re-litigated or rewritten by a later check.
-            return self._build(job)
 
         # Coverage is checked against the authoritative blueprint, not the rows
         # that happen to exist.  A question nobody marked is a missing mark, not
