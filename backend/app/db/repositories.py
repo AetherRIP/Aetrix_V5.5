@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.errors import AppError, ErrorCode
@@ -735,6 +736,31 @@ class JobRepository:
             .limit(1)
         )
 
+    def model_attempts(
+        self, tenant_id: uuid.UUID, job_id: uuid.UUID, *, limit: int = 50
+    ) -> list[ProviderUsage]:
+        """Every marking attempt recorded for one job, oldest first.
+
+        The ledger is append-only, so it is the only source that still knows which
+        models a job tried -- including a fallback attempt from an execution that
+        has already ended, and a failed attempt whose reply was never used.
+        ``double_check`` is included because it is a second marking call; the
+        other purposes (extraction, transcription, review) are not marking.
+        """
+
+        return list(
+            self.session.scalars(
+                select(ProviderUsage)
+                .where(
+                    ProviderUsage.tenant_id == tenant_id,
+                    ProviderUsage.job_id == job_id,
+                    ProviderUsage.purpose.in_(("marking", "double_check")),
+                )
+                .order_by(ProviderUsage.created_at.asc(), ProviderUsage.id.asc())
+                .limit(limit)
+            ).all()
+        )
+
     def review_decisions(
         self, tenant_id: uuid.UUID, job_id: uuid.UUID, *, limit: int = 50
     ) -> list[ReviewDecision]:
@@ -1302,6 +1328,20 @@ class PromptVersionRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    def _existing(self, prompt_id: str, version: int) -> PromptVersion | None:
+        return self.session.scalar(
+            select(PromptVersion).where(
+                PromptVersion.prompt_id == prompt_id, PromptVersion.version == version
+            )
+        )
+
+    def _mismatch(self, prompt_id: str, version: int) -> AppError:
+        return AppError(
+            ErrorCode.CONFLICT,
+            "A prompt asset changed without incrementing its version.",
+            details={"prompt_id": prompt_id, "version": version},
+        )
+
     def get_or_create(
         self,
         *,
@@ -1311,18 +1351,10 @@ class PromptVersionRepository:
         path: str,
         model_role: str,
     ) -> PromptVersion:
-        existing = self.session.scalar(
-            select(PromptVersion).where(
-                PromptVersion.prompt_id == prompt_id, PromptVersion.version == version
-            )
-        )
+        existing = self._existing(prompt_id, version)
         if existing is not None:
             if existing.content_hash != content_hash:
-                raise AppError(
-                    ErrorCode.CONFLICT,
-                    "A prompt asset changed without incrementing its version.",
-                    details={"prompt_id": prompt_id, "version": version},
-                )
+                raise self._mismatch(prompt_id, version)
             return existing
         row = PromptVersion(
             prompt_id=prompt_id,
@@ -1331,8 +1363,19 @@ class PromptVersionRepository:
             path=path,
             model_role=model_role,
         )
-        self.session.add(row)
-        self.session.flush()
+        # Batches of one document run concurrently, so two threads can reach a
+        # brand-new prompt version at the same moment. The savepoint lets the
+        # loser of the unique constraint re-read the winner's row instead of
+        # discarding the surrounding transaction and failing the batch.
+        try:
+            with self.session.begin_nested():
+                self.session.add(row)
+                self.session.flush()
+        except IntegrityError:
+            existing = self._existing(prompt_id, version)
+            if existing is None or existing.content_hash != content_hash:
+                raise self._mismatch(prompt_id, version) from None
+            return existing
         return row
 
 
