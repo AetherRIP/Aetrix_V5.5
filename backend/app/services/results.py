@@ -24,6 +24,7 @@ from ..audit.service import AuditService
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.security import Principal, ensure_reviewer
+from ..correction import criterion_adjudication
 from ..correction import verification_status as verification_completeness
 from ..correction.guard import RESULT_SOURCE_REFUSED
 from ..correction.processing import (
@@ -598,6 +599,30 @@ class ResultsService:
                         row.question_id: _processing_state(row)
                         for row in undecided_rows[:50]
                     },
+                },
+            )
+
+        # Criterion verification is re-checked from the stored records, not from
+        # the transient review flag.  A paper marked while the page-anchored
+        # stage was required may not be approved while an award has no ``PASS``:
+        # a failed, unverifiable, not-run or absent verdict all block, and none
+        # of them can be cleared by another question's success.
+        criterion_block = criterion_adjudication.approval_block(
+            rows,
+            verification_completeness.records_from_rows(
+                self.results.verifications(job.id)
+            ),
+            required=getattr(job, "criterion_adjudication_status", None) == "REQUIRED",
+        )
+        if criterion_block.blocked:
+            raise AppError(
+                ErrorCode.CONFLICT,
+                "Criterion verification does not pass for every awarded question, "
+                "so this result cannot be approved. A person must resolve each "
+                "question listed before approval.",
+                details={
+                    "questions": list(criterion_block.questions)[:50],
+                    "reasons": list(criterion_block.reasons)[:20],
                 },
             )
 

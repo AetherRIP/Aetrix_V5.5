@@ -49,7 +49,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ...audit.service import AuditService
 from ...core.config import CORRECTION_ENGINE_VERSION, Settings
 from ...core.errors import AppError, ErrorCode
-from ...core.ids import sha256_hex
+from ...core.ids import sha256_hex, utcnow
 from ...core.marking_policy import (
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
@@ -83,6 +83,7 @@ from ...services.provider_calls import ProviderCallService
 from ...storage import build_storage
 from ...storage.base import Storage, StorageError
 from .. import (
+    criterion_adjudication,
     criterion_identity,
     evidence,
     evidence_check,
@@ -179,6 +180,10 @@ PROMPT_TRANSCRIPTION = "aetrix_v5_5_transcription"
 #: request.  It is a separate identity, so a batched reading can never be
 #: mistaken for the per-question prompt in the provenance of a verdict.
 PROMPT_TRANSCRIPTION_BATCH = "aetrix_v5_5_transcription_batch"
+#: The page-anchored criterion stage.  It is a separate identity from the blind
+#: reading because it is a different question about the same page: the reader
+#: says what the ink looks like, this stage says whether that ink earns the mark.
+PROMPT_CRITERION_ADJUDICATION = criterion_adjudication.PROMPT_ID
 
 #: The prompt versions whose reply contract asks for the page each quotation is
 #: written on.  Requiring a page from a prompt that never offered one would
@@ -1302,6 +1307,76 @@ class _MarkingRun:
             )
             parts.append(LLMInput.image_part(image, fitted.mime))
         return tuple(parts), fitted.describe()
+
+    def _adjudication_inputs(
+        self,
+        leaf: tuple[str, int, str | None, str],
+        *,
+        claims: list[criterion_adjudication.CriterionClaim],
+        pages: list[DocumentPage],
+        region: tuple[DocumentPage, dict[str, Any]] | None = None,
+    ) -> tuple[tuple[LLMInput, ...], dict[str, Any]]:
+        """The original pages, the criteria and the claim — never the transcript.
+
+        The marking pass's *reading* is what this stage exists to test, so its
+        transcription is not sent: only its award and the script text it quotes
+        as justification, explicitly labelled as claims.  The whole page is
+        always sent.  A cited region may be added as a zoom, but the page stays
+        authoritative, so a wrong box or an answer written elsewhere cannot hide
+        the writing under test.
+        """
+
+        question_id, _max_marks, answer_type, _parent_id = leaf
+        ceiling = transcription.TRANSCRIPTION_REQUEST_MAX_PAGES
+        if len(pages) > ceiling:
+            raise AppError(
+                ErrorCode.CONFIGURATION_ERROR,
+                "A criterion request cannot carry this many pages; the question "
+                "must be recorded as unverified instead of being sent a "
+                "truncated script.",
+                details={"pages": len(pages), "max_pages": ceiling},
+            )
+        fitted = self._fitted_pages(pages)
+        note: str | None = None
+        crop_meta: dict[str, Any] | None = None
+        if region is not None:
+            page, bbox = region
+            note = criterion_adjudication.region_note(page.page_index, bbox)
+        parts: list[LLMInput] = [
+            LLMInput.text_part(criterion_adjudication.instructions()),
+            LLMInput.text_part(
+                criterion_adjudication.task_text(
+                    question_id=question_id,
+                    answer_type=answer_type,
+                    claims=claims,
+                    region_note=note,
+                )
+            ),
+        ]
+        for page, image in zip(pages, fitted.images, strict=True):
+            parts.append(
+                LLMInput.text_part(
+                    f"Page {page.page_index} of {len(pages)} supplied. This is the "
+                    "page's number in the student's own document; cite it as the "
+                    "page you read."
+                )
+            )
+            parts.append(LLMInput.image_part(image, fitted.mime))
+        if region is not None and self.settings.marking.criterion_adjudication_region_zoom:
+            page, bbox = region
+            zoom = criterion_adjudication.crop_region(self._page_image(page), bbox)
+            if zoom is not None:
+                parts.append(
+                    LLMInput.text_part(
+                        f"Zoom of the region the marking pass cited on page "
+                        f"{page.page_index}. It may be the wrong region; the full "
+                        "page above is authoritative."
+                    )
+                )
+                parts.append(LLMInput.image_part(zoom, "image/jpeg"))
+                crop_meta = {"page": page.page_index, "bbox": dict(bbox)}
+        meta = {**fitted.describe(), "zoom": crop_meta}
+        return tuple(parts), meta
 
     def _prompt_identity(self, call: Any, prompt_id: str) -> str:
         """The identity of the prompt that actually answered, not the newest one."""
@@ -3006,6 +3081,13 @@ class AetrixPipeline(CorrectionPipeline):
         transcription_detail = self._transcribe(working, rows)
         if transcription_detail is not None:
             rows = results.list_for_job(tenant_id, current.id)
+        # The page-anchored stage runs after the blind reading it complements:
+        # the reading establishes what is on the page, and this stage decides
+        # whether that writing earns the awarded mark point.  It is a separate
+        # request, a separate prompt and a separate record.
+        adjudication_detail = self._adjudicate(working, rows)
+        if adjudication_detail is not None:
+            rows = results.list_for_job(tenant_id, current.id)
         # Cancellation must be observed between verification stages too: a
         # cancelled job may not keep spending requests, and the rows it produced
         # are discarded exactly as they are during marking.
@@ -3070,6 +3152,15 @@ class AetrixPipeline(CorrectionPipeline):
             "unverified_awards": len(ungrounded),
             "ungrounded": list(ungrounded)[:20],
         }
+
+        # -- criterion gate ---------------------------------------------------
+        # Evidence existence is not criterion satisfaction, and a record the run
+        # never wrote is not a passed check.  This gate re-reads the stored
+        # verdicts per question at the point of aggregation, so a missing,
+        # NOT_RUN, unverifiable or contradicted criterion keeps that question in
+        # review even if the stage's own loop failed to flag it.  It never
+        # changes an award and never touches another question's verdict.
+        criterion_gate = self._criterion_gate(working, rows, results)
 
         # Every scoreable leaf must have a row.  A leaf with no row is not a zero
         # and not a review item: it is an omission, and a paper whose marks do
@@ -3139,6 +3230,8 @@ class AetrixPipeline(CorrectionPipeline):
             "scheme_findings": list(dict.fromkeys(working.scheme_findings))[:20],
             "page_mapping": mapping_detail,
             "transcription": transcription_detail,
+            "criterion_adjudication": adjudication_detail,
+            "criterion_gate": criterion_gate,
             "double_check": double_check,
             "evidence_gate": evidence_gate,
             "marking_mode": working.marking_mode,
@@ -3188,7 +3281,11 @@ class AetrixPipeline(CorrectionPipeline):
         # on the job so a later reader cannot mistake "completed" for "fully
         # verified".
         paper_verification = verification_completeness.summarise(
-            rows, verification_completeness.records_from_rows(results.verifications(current.id))
+            rows,
+            verification_completeness.records_from_rows(results.verifications(current.id)),
+            # A paper marked while criterion verification was required may not
+            # report itself as verified when that check never ran.
+            criterion_required=bool(settings.marking.criterion_adjudication_enabled),
         )
         detail["verification"] = paper_verification.describe()
         current.verification_status = paper_verification.status
@@ -4382,6 +4479,625 @@ class AetrixPipeline(CorrectionPipeline):
             "disagreements": disagreements,
             **counts,
         }
+
+    # -- page-anchored criterion adjudication ------------------------------
+    def _adjudication_claim(
+        self,
+        result: CriterionResult,
+        criteria_by_id: dict[Any, Any],
+        quotes: dict[Any, list[str]],
+    ) -> criterion_adjudication.CriterionClaim:
+        """One awarded mark point, stated as a claim about the page."""
+
+        criterion = criteria_by_id.get(result.criterion_id)
+        ordinal = getattr(criterion, "ordinal", None)
+        code = str(getattr(criterion, "code", result.code))
+        marks = int(getattr(criterion, "marks", 0) or 0)
+        return criterion_adjudication.CriterionClaim(
+            reference=criterion_identity.criterion_reference(
+                code, int(ordinal) if ordinal is not None else 0
+            ),
+            code=code,
+            marks=marks,
+            description=str(getattr(criterion, "description", "") or ""),
+            # The mark point was awarded, so the claim is that its own marks
+            # were earned.  The question-level award is not compared with a
+            # single mark point's value: a method mark is not the total.
+            awarded_marks=marks,
+            expected_answer=(
+                str(getattr(criterion, "expected_answer", None) or "").strip() or None
+            ),
+            required_evidence=(
+                str(getattr(criterion, "required_evidence", None) or "").strip() or None
+            ),
+            award_conditions=(
+                str(getattr(criterion, "award_conditions", None) or "").strip() or None
+            ),
+            withhold_conditions=(
+                str(getattr(criterion, "withhold_conditions", None) or "").strip() or None
+            ),
+            justification=tuple(quotes.get(result.criterion_id, ())[:4]),
+        )
+
+    def _apply_adjudication_concern(
+        self,
+        row: QuestionResult,
+        status: str,
+        *,
+        purpose: str,
+        references: list[str],
+    ) -> None:
+        """Route one adjudication verdict to the review flag it earns.
+
+        It never changes an award.  A contradicted criterion and an unverified
+        one are different findings, so they carry different codes; neither is
+        ever a silent acceptance.
+        """
+
+        if purpose == "ANSWER_PRESENCE":
+            signal = criterion_adjudication.answer_presence_signal(status)
+            if signal is None:
+                return
+            code, severity, message = signal
+            _with_concern(row, code=code, severity=severity, message=message)
+        else:
+            decision = criterion_adjudication.gate(
+                int(row.awarded_marks or 0), status, required=True
+            )
+            if not decision.requires_review:
+                return
+            severity = (
+                SEVERITY_DEFINITE
+                if decision.status == criterion_adjudication.VERDICT_FAIL
+                else SEVERITY_POSSIBLE
+            )
+            message = decision.message
+            if references:
+                message += " Mark points: " + ", ".join(references) + "."
+            _with_concern(row, code=decision.code, severity=severity, message=message)
+        row.review_required = True
+        row.status = status_for(ProcessingState.NEEDS_REVIEW)
+        row.processing_state = ProcessingState.NEEDS_REVIEW.value
+
+    def _record_not_run(
+        self,
+        working: _MarkingRun,
+        row: QuestionResult,
+        *,
+        reason: str,
+        references: list[str],
+        purpose: str = "CRITERION",
+        failure: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Store that adjudication did not run, and send the question to a person.
+
+        An absent check is never recorded by omission: the row gets an explicit
+        ``NOT_RUN`` record, so aggregation can see that this criterion has no
+        verdict instead of finding nothing and assuming there was nothing to
+        check.
+        """
+
+        now = utcnow().isoformat()
+        payload = {
+            "status": criterion_adjudication.VERDICT_NOT_RUN,
+            "purpose": purpose,
+            "question_id": row.question_id,
+            "reason": reason,
+            "reference": list(references),
+            "failure": failure,
+            "started_at": now,
+            "finished_at": now,
+            **(detail or {}),
+        }
+        working._persist_verifications(
+            row.question_id,
+            VerificationOutcome(review_required=False, reasons=[], records=[]),
+            [
+                VerificationRecord(
+                    kind=criterion_adjudication.KIND,
+                    status=criterion_adjudication.VERDICT_NOT_RUN,
+                    detail=payload,
+                )
+            ],
+        )
+        self._apply_adjudication_concern(
+            row,
+            criterion_adjudication.VERDICT_NOT_RUN,
+            purpose=purpose,
+            references=references,
+        )
+
+    def _adjudicate(
+        self, working: _MarkingRun, rows: list[QuestionResult]
+    ) -> dict[str, Any] | None:
+        """Verify each award against the original page, criterion by criterion.
+
+        The blind reading says what the page *looks like*; this stage says
+        whether what is written earns the mark.  It sees the page, the rubric
+        and the award as a claim — not the marking pass's transcription — and a
+        model permitted for independent review, never the marking model.
+
+        Nothing here changes an award.  A verdict of ``FAIL``, ``UNVERIFIABLE``,
+        ``NOT_RUN`` or a missing record sends the question to a person, and a
+        criterion the budget could not buy is recorded as not run rather than
+        left to look passed.
+        """
+
+        settings = working.settings
+        session = working.session
+        current = working.job
+        required = bool(settings.marking.criterion_adjudication_enabled)
+        # Stored on the job, because approval must read what this paper required
+        # when it was marked, not what the deployment is configured to require
+        # today.
+        current.criterion_adjudication_status = "REQUIRED" if required else "NOT_REQUIRED"
+        if not required:
+            runs.record_run(
+                session,
+                job=current,
+                stage=runs.STAGE_ADJUDICATION,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "criterion adjudication is disabled by configuration"},
+            )
+            session.commit()
+            return None
+
+        budget = int(settings.marking.criterion_adjudication_max_questions)
+        question_by_row = {row.id: row.question_id for row in rows}
+        criteria_by_id: dict[Any, Any] = {
+            criterion.id: criterion
+            for criteria in working.criteria_by_question.values()
+            for criterion in criteria
+        }
+        awarded: dict[str, list[CriterionResult]] = defaultdict(list)
+        row_ids = [row.id for row in rows]
+        if row_ids:
+            for result in session.scalars(
+                select(CriterionResult).where(
+                    CriterionResult.question_result_id.in_(row_ids),
+                    CriterionResult.awarded.is_(True),
+                )
+            ):
+                owner = question_by_row.get(result.question_result_id)
+                if owner is not None:
+                    awarded[owner].append(result)
+        quotes: dict[Any, list[str]] = defaultdict(list)
+        bboxes: dict[Any, tuple[Any, dict[str, Any]]] = {}
+        if row_ids:
+            for item in session.scalars(
+                select(MarkingEvidence).where(
+                    MarkingEvidence.question_result_id.in_(row_ids),
+                    MarkingEvidence.kind == "QUOTE",
+                )
+            ):
+                if item.criterion_id is None:
+                    continue
+                if (item.quote or "").strip():
+                    quotes[item.criterion_id].append((item.quote or "").strip())
+                if isinstance(item.bbox, dict) and item.page_id is not None:
+                    bboxes[item.criterion_id] = (item.page_id, item.bbox)
+        # A question already adjudicated keeps its verdict: a resumed execution
+        # must not buy the same reading twice, and a person's decision after it
+        # must not be quietly re-litigated by a retry.
+        existing = set(
+            session.scalars(
+                select(VerificationResult.question_id).where(
+                    VerificationResult.job_id == current.id,
+                    VerificationResult.kind == criterion_adjudication.KIND,
+                )
+            )
+        )
+        evidence_records = {
+            record.question_id: record
+            for record in session.scalars(
+                select(VerificationResult).where(
+                    VerificationResult.job_id == current.id,
+                    VerificationResult.kind == "EVIDENCE",
+                )
+            )
+        }
+        transcription_records = {
+            record.question_id: record
+            for record in session.scalars(
+                select(VerificationResult).where(
+                    VerificationResult.job_id == current.id,
+                    VerificationResult.kind == "TRANSCRIPTION",
+                )
+            )
+        }
+
+        targets: list[dict[str, Any]] = []
+        for row in rows:
+            if row.question_id in existing:
+                continue
+            awarded_marks = int(row.awarded_marks or 0)
+            if awarded_marks > 0:
+                results_for_row = awarded.get(row.question_id, [])
+                linked = [item for item in results_for_row if item.criterion_id is not None]
+                if not linked:
+                    # An award with no identified mark point cannot be verified
+                    # against a criterion: there is no criterion to state.  It is
+                    # recorded and sent to a person, never passed by default.
+                    self._record_not_run(
+                        working,
+                        row,
+                        reason="CRITERION_NOT_IDENTIFIED",
+                        references=[],
+                    )
+                    session.commit()
+                    continue
+                claims = [
+                    self._adjudication_claim(item, criteria_by_id, quotes)
+                    for item in linked
+                    if item.criterion_id in criteria_by_id
+                ]
+                if not claims:
+                    self._record_not_run(
+                        working,
+                        row,
+                        reason="CRITERION_NOT_IN_APPROVED_SCHEME",
+                        references=[str(item.code) for item in linked],
+                    )
+                    session.commit()
+                    continue
+                targets.append(
+                    {
+                        "row": row,
+                        "claims": claims,
+                        "purpose": "CRITERION",
+                        "references": [claim.reference for claim in claims],
+                        "criteria": [item.criterion_id for item in linked],
+                    }
+                )
+                continue
+            # A zero is the mirror case.  The blind reading can contain a
+            # plausible answer the candidate never wrote, so an answer the
+            # reading reports is a claim about the page as well.  Only a
+            # question already flagged as a possible missed answer is bought:
+            # this is an investigation, not a second sweep of the paper.
+            record = evidence_records.get(row.question_id)
+            missed = (record.detail or {}).get("missed_answer") if record else None
+            if not isinstance(missed, dict):
+                continue
+            if str(missed.get("status") or "") not in {
+                evidence_support.STATUS_FAIL,
+                evidence_support.STATUS_UNVERIFIABLE,
+            }:
+                continue
+            if str(missed.get("reason") or "") not in {
+                evidence_support.REASON_MATCHES_EXPECTED,
+                "EXPECTED_ANSWER_MAY_BE_PRESENT",
+            }:
+                continue
+            answer_criteria = [
+                criterion
+                for criterion in working.criteria_by_question.get(row.question_id, [])
+                if str(getattr(criterion, "expected_answer", None) or "").strip()
+            ]
+            if not answer_criteria:
+                continue
+            criterion = answer_criteria[-1]
+            ordinal = getattr(criterion, "ordinal", None)
+            code = str(getattr(criterion, "code", ""))
+            reading = transcription_records.get(row.question_id)
+            claimed = str((reading.detail or {}).get("transcript") or "") if reading else ""
+            claim = criterion_adjudication.CriterionClaim(
+                reference=criterion_identity.criterion_reference(
+                    code, int(ordinal) if ordinal is not None else 0
+                ),
+                code=code,
+                marks=int(getattr(criterion, "marks", 0) or 0),
+                description=str(getattr(criterion, "description", "") or ""),
+                awarded_marks=0,
+                expected_answer=(
+                    str(getattr(criterion, "expected_answer", None) or "").strip() or None
+                ),
+                required_evidence=(
+                    str(getattr(criterion, "required_evidence", None) or "").strip()
+                    or None
+                ),
+                justification=tuple([claimed]) if claimed else (),
+                claim_source="the independent reading",
+            )
+            targets.append(
+                {
+                    "row": row,
+                    "claims": [claim],
+                    "purpose": "ANSWER_PRESENCE",
+                    "references": [claim.reference],
+                    "criteria": [criterion.id],
+                }
+            )
+
+        counts = {
+            "targets": len(targets),
+            "requests": 0,
+            "passed": 0,
+            "failed": 0,
+            "unverifiable": 0,
+            "not_run": 0,
+            "unavailable": 0,
+            "answers_confirmed": 0,
+            "answers_absent": 0,
+        }
+        if not targets:
+            runs.record_run(
+                session,
+                job=current,
+                stage=runs.STAGE_ADJUDICATION,
+                outcome=runs.OUTCOME_OK,
+                detail={**counts, "already_adjudicated": len(existing)},
+            )
+            session.commit()
+            return {**counts, "enabled": True}
+
+        mapped, cited, owners = working._transcription_page_maps(rows)
+        pages_by_id = {str(page.id): page for page in working.readable}
+        page_limit = int(settings.marking.transcription_max_pages)
+        log: list[dict[str, Any]] = []
+        prompt_versions: list[str] = []
+        for target in targets:
+            if self._cancelled(session, current.id):
+                break
+            row = target["row"]
+            references: list[str] = list(target["references"])
+            claims: list[criterion_adjudication.CriterionClaim] = list(target["claims"])
+            if counts["requests"] >= budget:
+                counts["not_run"] += 1
+                self._record_not_run(
+                    working,
+                    row,
+                    reason=criterion_adjudication.REASON_BUDGET,
+                    references=references,
+                    purpose=target["purpose"],
+                    detail={"budget": budget, "targets": len(targets)},
+                )
+                session.commit()
+                continue
+            leaf = working.leaf_by_question.get(row.question_id)
+            if leaf is None:
+                counts["not_run"] += 1
+                self._record_not_run(
+                    working,
+                    row,
+                    reason="QUESTION_NOT_IN_BLUEPRINT",
+                    references=references,
+                    purpose=target["purpose"],
+                )
+                session.commit()
+                continue
+            selection = _select_transcription_pages(
+                row.question_id,
+                pages=working.readable,
+                mapped=mapped,
+                citations=cited,
+                owners=owners,
+                page_limit=page_limit,
+            )
+            pages = [
+                pages_by_id[page_id]
+                for page_id in selection.page_ids
+                if page_id in pages_by_id
+            ]
+            if not selection.available or not pages:
+                # No request is spent on a page nobody can locate, and the
+                # criterion is not left looking verified either.
+                counts["unavailable"] += 1
+                self._record_not_run(
+                    working,
+                    row,
+                    reason=(
+                        criterion_adjudication.REASON_NO_PAGE
+                        if not pages
+                        else selection.reason or criterion_adjudication.REASON_UNAVAILABLE
+                    ),
+                    references=references,
+                    purpose=target["purpose"],
+                    detail={"page_source": selection.source},
+                )
+                session.commit()
+                continue
+            region: tuple[DocumentPage, dict[str, Any]] | None = None
+            for criterion_id in target["criteria"]:
+                found = bboxes.get(criterion_id)
+                if found is None:
+                    continue
+                page_id, bbox = found
+                page = pages_by_id.get(str(page_id))
+                if page is not None and page in pages:
+                    region = (page, bbox)
+                    break
+            counts["requests"] += 1
+            started = utcnow().isoformat()
+            try:
+                inputs, image_meta = working._adjudication_inputs(
+                    leaf, claims=claims, pages=pages, region=region
+                )
+                call = working.call_model(
+                    leaf,
+                    prompt_id=PROMPT_CRITERION_ADJUDICATION,
+                    purpose=criterion_adjudication.PURPOSE,
+                    inputs=inputs,
+                    response_schema=criterion_adjudication.RESPONSE_SCHEMA,
+                    max_output_tokens=criterion_adjudication.MAX_OUTPUT_TOKENS,
+                )
+            except AppError as error:
+                if error.code in _RETRYABLE:
+                    raise RetryablePipelineError(str(error)) from error
+                counts["not_run"] += 1
+                failure = f"{error.code.value}: {error.message[:300]}"
+                self._record_not_run(
+                    working,
+                    row,
+                    reason=criterion_adjudication.REASON_UNAVAILABLE,
+                    references=references,
+                    purpose=target["purpose"],
+                    failure=failure,
+                    detail={"pages": [page.page_index for page in pages]},
+                )
+                log.append(
+                    {
+                        "question_id": row.question_id,
+                        "status": criterion_adjudication.VERDICT_NOT_RUN,
+                        "failure": failure,
+                    }
+                )
+                session.commit()
+                continue
+            identity = working._prompt_identity(call, PROMPT_CRITERION_ADJUDICATION)
+            if identity not in prompt_versions:
+                prompt_versions.append(identity)
+            adjudication = criterion_adjudication.parse_reply(
+                call.response.text,
+                question_id=row.question_id,
+                references=references,
+                supplied_pages=[page.page_index for page in pages],
+                expected_by_reference={
+                    claim.reference: claim.expected_answer
+                    for claim in claims
+                    if claim.expected_answer
+                },
+            )
+            detail = criterion_adjudication.record_detail(
+                adjudication=adjudication,
+                claims=claims,
+                pages=[page.page_index for page in pages],
+                pages_selected=list(selection.page_indices),
+                page_source=selection.source,
+                model=call.response.model,
+                prompt_version=identity,
+                usage_id=str(call.usage_id) if call.usage_id else None,
+                prompt_sha256=getattr(call.prompt, "content_hash", None),
+                started_at=started,
+                finished_at=utcnow().isoformat(),
+                attempts=1,
+                crop={"zoom": image_meta.get("zoom"), **image_meta},
+                purpose=target["purpose"],
+            )
+            working._persist_verifications(
+                row.question_id,
+                VerificationOutcome(review_required=False, reasons=[], records=[]),
+                [
+                    VerificationRecord(
+                        kind=criterion_adjudication.KIND,
+                        status=adjudication.status,
+                        detail=detail,
+                    )
+                ],
+            )
+            self._apply_adjudication_concern(
+                row,
+                adjudication.status,
+                purpose=target["purpose"],
+                references=references,
+            )
+            if adjudication.status == criterion_adjudication.VERDICT_PASS:
+                counts["passed"] += 1
+                if target["purpose"] == "ANSWER_PRESENCE":
+                    counts["answers_confirmed"] += 1
+            elif adjudication.status == criterion_adjudication.VERDICT_FAIL:
+                counts["failed"] += 1
+                if target["purpose"] == "ANSWER_PRESENCE":
+                    counts["answers_absent"] += 1
+            elif adjudication.status == criterion_adjudication.VERDICT_NOT_RUN:
+                counts["not_run"] += 1
+            else:
+                counts["unverifiable"] += 1
+            log.append(
+                {
+                    "question_id": row.question_id,
+                    "purpose": target["purpose"],
+                    "status": adjudication.status,
+                    "reason": adjudication.reason,
+                    "references": references,
+                    "model": call.response.model,
+                    "prompt_version": identity,
+                    "usage_id": str(call.usage_id) if call.usage_id else None,
+                }
+            )
+            # One verdict, one durable record: a crash after this point must not
+            # make the next execution buy the same page reading again.
+            session.commit()
+
+        session.flush()
+        runs.record_run(
+            session,
+            job=current,
+            stage=runs.STAGE_ADJUDICATION,
+            outcome=(
+                runs.OUTCOME_REVIEW
+                if counts["failed"]
+                or counts["unverifiable"]
+                or counts["not_run"]
+                or counts["unavailable"]
+                else runs.OUTCOME_OK
+            ),
+            prompt_version=prompt_versions[-1] if prompt_versions else None,
+            detail={
+                **counts,
+                "budget": budget,
+                "already_adjudicated": len(existing),
+                "prompt_versions": prompt_versions,
+                "results": log,
+            },
+        )
+        session.commit()
+        return {**counts, "enabled": True}
+
+    def _criterion_gate(
+        self,
+        working: _MarkingRun,
+        rows: list[QuestionResult],
+        results: ResultRepository,
+    ) -> dict[str, Any]:
+        """Enforce criterion verification from the stored records, per question.
+
+        The adjudication stage already flags the questions it visited; this gate
+        is the aggregation-time check that does not depend on that loop having
+        completed.  It reads the persisted ``CRITERION`` verdict for each award
+        and fails closed on a missing record, a ``NOT_RUN``, an unverifiable
+        verdict and a contradiction alike — with a distinct code for each, since
+        they call for different corrections.
+        """
+
+        settings = working.settings
+        session = working.session
+        required = bool(settings.marking.criterion_adjudication_enabled)
+        detail: dict[str, Any] = {"enabled": required, "blocked": [], "decisions": []}
+        if not required:
+            return detail
+        records = verification_completeness.records_from_rows(
+            results.verifications(working.job.id)
+        )
+        for row in rows:
+            found = records.get(str(row.question_id), {}).get(
+                criterion_adjudication.KIND
+            )
+            status = found[0] if found is not None else None
+            decision = criterion_adjudication.gate(
+                int(row.awarded_marks or 0), status, required=True
+            )
+            detail["decisions"].append(
+                {"question_id": row.question_id, **decision.describe()}
+            )
+            if not decision.requires_review:
+                continue
+            severity = (
+                SEVERITY_DEFINITE
+                if decision.status == criterion_adjudication.VERDICT_FAIL
+                else SEVERITY_POSSIBLE
+            )
+            _with_concern(
+                row, code=decision.code, severity=severity, message=decision.message
+            )
+            row.review_required = True
+            row.status = status_for(ProcessingState.NEEDS_REVIEW)
+            row.processing_state = ProcessingState.NEEDS_REVIEW.value
+            detail["blocked"].append(row.question_id)
+        detail["blocked_count"] = len(detail["blocked"])
+        session.commit()
+        return detail
 
     def _double_check(
         self, working: _MarkingRun, rows: list[QuestionResult]

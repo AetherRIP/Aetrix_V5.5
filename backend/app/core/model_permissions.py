@@ -157,6 +157,10 @@ MODEL_CHAIN_CAPABILITY: dict[str, AICapability] = {
 #: configuration came to execute.  The purpose is the authority here.
 PURPOSE_CAPABILITIES: dict[str, AICapability] = {
     "transcription": AICapability.TRANSCRIPTION,
+    # Page-anchored criterion adjudication reads the original page against the
+    # rubric.  That is independent review, not marking and not transcription: it
+    # must run on a model permitted for review, which the marking model is not.
+    "criterion_adjudication": AICapability.INDEPENDENT_REVIEW,
 }
 
 

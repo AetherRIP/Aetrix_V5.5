@@ -383,5 +383,5 @@ def test_the_revision_chain_has_exactly_one_head() -> None:
         for parent in (down if isinstance(down, list) else [down])
         if parent
     }
-    assert known - parents == {"0046_platform_settings"}
+    assert known - parents == {"0047_criterion_adjudication"}
     assert parents <= known, "a down_revision names a revision that does not exist"

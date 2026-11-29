@@ -539,6 +539,11 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
             "'VERIFICATION_FAILED','VERIFICATION_NOT_REQUIRED')",
             name="verification_status",
         ),
+        CheckConstraint(
+            "criterion_adjudication_status IS NULL OR "
+            "criterion_adjudication_status IN ('NOT_REQUIRED','REQUIRED')",
+            name="criterion_adjudication_status",
+        ),
     )
 
     assignment_id: Mapped[uuid.UUID] = mapped_column(
@@ -600,6 +605,13 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
     #: a paper that is part way through, and a resumed job keeps the mode its
     #: rows were produced in.  Null only for jobs that never reached marking.
     marking_mode: Mapped[str | None] = mapped_column(String(20))
+    #: Whether page-anchored criterion verification was **required** for this
+    #: paper when it was marked.  Approval reads this stored fact rather than the
+    #: deployment's current configuration, so a later configuration change cannot
+    #: retroactively un-require verification for a paper that needed it — or
+    #: retroactively require it for a paper that predates the stage.  Null on
+    #: rows written before the column existed.
+    criterion_adjudication_status: Mapped[str | None] = mapped_column(String(20))
 
 
 class JobEvent(UUIDPrimaryKey, TenantScoped, Base):
@@ -796,13 +808,13 @@ class VerificationResult(UUIDPrimaryKey, TenantScoped, Base):
         UniqueConstraint("job_id", "question_id", "kind", name="uq_verification_identity"),
         CheckConstraint(
             "kind IN ('MATHEMATICAL','INTEGRITY','DOUBLE_CHECK',"
-            "'SCHEME_MATHEMATICAL','TRANSCRIPTION','EVIDENCE')",
+            "'SCHEME_MATHEMATICAL','TRANSCRIPTION','EVIDENCE','CRITERION')",
             name="kind",
         ),
         CheckConstraint(
             "status IN ('EQUIVALENT','DIFFERENT','UNKNOWN','PASS','FAIL',"
             "'REVIEW_REQUIRED','AGREES','DISAGREES','UNVERIFIABLE',"
-            "'SKIPPED','DIFFERS','ABSENT')",
+            "'SKIPPED','DIFFERS','ABSENT','NOT_RUN')",
             name="status",
         ),
     )

@@ -848,6 +848,24 @@ class MarkingSettings(BaseModel):
     #: award beyond the budget stays unverified and reaches a person; it is never
     #: presented as checked.
     evidence_check_max_questions: int = Field(default=60, ge=0, le=200)
+    #: Whether an award's criterion is verified against the **original page** by
+    #: a separate, rubric-aware stage.  Off by default: it costs one request per
+    #: awarded question and its accuracy on this deployment's pages has not been
+    #: measured, and an unvalidated verification stage must not silently become
+    #: the thing that decides what is accepted.  When it is on, the gate is hard:
+    #: ``PASS`` may stand, ``FAIL`` and ``UNVERIFIABLE`` send the question to a
+    #: person, and ``NOT_RUN`` or a missing record is never treated as a pass.
+    criterion_adjudication_enabled: bool = False
+    #: How many awarded questions one paper may have their criteria adjudicated
+    #: for.  It bounds real requests, not a sample: one request carries all of a
+    #: question's awarded mark points, each judged separately.  An award beyond
+    #: the budget gets an explicit ``NOT_RUN`` record and reaches a person; it is
+    #: never skipped silently and never assumed satisfied.
+    criterion_adjudication_max_questions: int = Field(default=12, ge=0, le=60)
+    #: Whether a cited evidence region is sent as an extra zoom beside the whole
+    #: page.  The whole page is always sent, so a wrong region cannot hide the
+    #: writing under test; the zoom only helps a small scan.
+    criterion_adjudication_region_zoom: bool = True
 
 
 class WorkerSettings(BaseModel):

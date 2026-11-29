@@ -133,6 +133,14 @@
       "model_role": "review",
       "description": "Blindly transcribe several questions answered on one page set, one reading per question, without marks or scheme.",
       "content_hash": "f818550991a042c7352a20ba316ac13e88fc84b42bdd2cec446e9f771cdaf4ea"
+    },
+    {
+      "id": "aetrix_v5_5_criterion_adjudication",
+      "version": 1,
+      "path": "aetrix_v5_5_criterion_adjudication/v1.md",
+      "model_role": "review",
+      "description": "Verify one question's awarded mark points against the original page image, treating the marking pass's reading as a claim.",
+      "content_hash": "3dae702879bead278afbc7edfc80548d87dc09edac41a0c68beaa8cc6ee83072"
     }
   ]
 }

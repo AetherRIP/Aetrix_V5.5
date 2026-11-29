@@ -25,6 +25,9 @@ STAGE_INTEGRITY = "INTEGRITY"
 STAGE_MAPPING = "MAPPING"
 STAGE_DOUBLE_CHECK = "DOUBLE_CHECK"
 STAGE_TRANSCRIPTION = "TRANSCRIPTION"
+#: The page-anchored criterion stage, recorded separately from the blind reading:
+#: one reads text without the rubric, the other reads the page against it.
+STAGE_ADJUDICATION = "ADJUDICATION"
 STAGE_GUARD = "GUARD"
 
 OUTCOME_OK = "OK"

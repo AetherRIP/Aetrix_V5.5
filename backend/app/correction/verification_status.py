@@ -24,10 +24,11 @@ Required checks per question
     For every awarded question.  Each award must rest on a quotation the blind
     reading could find in the script.  A question with no evidence check is
     partially verified, never verified.
-``TRANSCRIPTION`` / ``DOUBLE_CHECK``
+``TRANSCRIPTION`` / ``DOUBLE_CHECK`` / ``CRITERION``
     When the run actually bought one for this question.  Once a check has been
-    attempted, its outcome is required: an ``UNVERIFIABLE`` reading is a reason
-    for a person, not a missing optional step.
+    attempted, its outcome is required: an ``UNVERIFIABLE`` reading or a
+    ``NOT_RUN`` criterion adjudication is a reason for a person, not a missing
+    optional step.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ KIND_SCHEME_MATHEMATICAL = "SCHEME_MATHEMATICAL"
 KIND_TRANSCRIPTION = "TRANSCRIPTION"
 KIND_EVIDENCE = "EVIDENCE"
 KIND_DOUBLE_CHECK = "DOUBLE_CHECK"
+KIND_CRITERION = "CRITERION"
 
 #: The check kinds that make a question "independently verified" rather than
 #: merely internally consistent.
@@ -66,6 +68,7 @@ INDEPENDENT_KINDS = frozenset(
         KIND_TRANSCRIPTION,
         KIND_EVIDENCE,
         KIND_DOUBLE_CHECK,
+        KIND_CRITERION,
     }
 )
 
@@ -180,12 +183,35 @@ def _verdicts(
         if status == "DISAGREES":
             return _CONTRADICTED, "An independent examiner awarded a different mark."
         return _UNVERIFIABLE, "The second marking could not be read."
+    if kind == KIND_CRITERION:
+        if status == "PASS":
+            return _VERIFIED, ""
+        if status == "FAIL":
+            return (
+                _CONTRADICTED,
+                "The page-anchored verification found that the criterion is not "
+                "satisfied by the writing on the page.",
+            )
+        if status == "NOT_RUN":
+            # The stage did not adjudicate this criterion.  That is not a pass
+            # and not a contradiction of the award: it is an absent check, and
+            # an absent check keeps the question in front of a person.
+            return (
+                _UNVERIFIABLE,
+                "The criterion was not verified against the page.",
+            )
+        return (
+            _UNVERIFIABLE,
+            "The page-anchored verification could not establish the criterion.",
+        )
     return _UNVERIFIABLE, f"Unknown verification kind {kind!r}."
 
 
 def question_verification(
     row: Any,
     records: Mapping[str, tuple[str, dict[str, Any]]],
+    *,
+    criterion_required: bool = False,
 ) -> QuestionVerification:
     """Derive one question's status from its row and stored verdicts."""
 
@@ -206,6 +232,12 @@ def question_verification(
     for kind in (KIND_TRANSCRIPTION, KIND_DOUBLE_CHECK):
         if kind in records:
             required.append(kind)
+    # A criterion verdict is a verdict about *an award*.  A zero can carry one
+    # too — the missed-answer investigation reads the page for an answer nobody
+    # was awarded for — but that record says nothing about a mark, so it is not
+    # a required check on a zero and cannot turn the paper into a failed one.
+    if awarded > 0 and criterion_required and KIND_CRITERION not in required:
+        required.append(KIND_CRITERION)
 
     verified: list[str] = []
     contradicted: list[str] = []
@@ -271,11 +303,17 @@ def question_verification(
 def summarise(
     rows: Iterable[Any],
     records_by_question: Mapping[str, Mapping[str, tuple[str, dict[str, Any]]]],
+    *,
+    criterion_required: bool = False,
 ) -> PaperVerification:
     """Derive the paper's status from every question's verification state."""
 
     questions = tuple(
-        question_verification(row, records_by_question.get(str(row.question_id), {}))
+        question_verification(
+            row,
+            records_by_question.get(str(row.question_id), {}),
+            criterion_required=criterion_required,
+        )
         for row in rows
     )
     statuses = [item.status for item in questions]
@@ -349,6 +387,7 @@ def records_from_rows(rows: Iterable[Any]) -> dict[str, dict[str, tuple[str, dic
 __all__ = [
     "CODE_EVIDENCE_NOT_CHECKED",
     "INDEPENDENT_KINDS",
+    "KIND_CRITERION",
     "KIND_DOUBLE_CHECK",
     "KIND_EVIDENCE",
     "KIND_INTEGRITY",
