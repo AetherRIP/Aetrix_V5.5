@@ -852,7 +852,7 @@ function OverviewTab({
                   ? count(catalogueData.selections?.review ? 1 : 0)
                   : '—'
             }
-            note="independent checking, never a marking fallback"
+            note="last resort of the route; never an assignment"
           />
           <Stat
             label="Google Cloud projects"
