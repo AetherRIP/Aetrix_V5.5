@@ -12,13 +12,13 @@ from ...core.errors import AppError, ErrorCode
 from ...core.security import Principal, ensure_exam_manager
 from ...db.models import Document
 from ...db.session import get_db_session
-from ...documents.blueprint_extraction import BlueprintExtractionService
+from ...documents.extraction_jobs import ExtractionJobService
+from ...documents.extraction_view import job_detail, job_read
 from ...documents.mapping import PageQuestionMapper
 from ...documents.service import DocumentService
 from ...prompts.registry import PromptRegistry
 from ...schemas.blueprint import BlueprintRead
 from ...schemas.documents import (
-    BlueprintExtractionRead,
     BlueprintExtractionRequest,
     BlueprintOverrideCreate,
     BlueprintOverrideRead,
@@ -26,11 +26,8 @@ from ...schemas.documents import (
     DocumentMappingRequest,
     DocumentPageRead,
     DocumentRead,
-    ExtractionBatchRead,
-    ProviderCallSummary,
     SchemeApprove,
     SchemeCriteriaApprove,
-    SchemeCriteriaExtractionRead,
     SchemeCriteriaExtractionRequest,
     SchemeCriterionCreate,
     SchemeCriterionRead,
@@ -39,6 +36,7 @@ from ...schemas.documents import (
     SchemeUploadRead,
     SchemeVersionRead,
 )
+from ...schemas.extraction import ExtractionJobAccepted, ExtractionJobDetailRead
 from ...services.blueprint_overrides import BlueprintOverrideService
 from ...services.provider_calls import ProviderCallService
 from ...services.scheme_criteria import SchemeCriteriaService
@@ -354,7 +352,8 @@ def revise_scheme_version(
 
 @router.post(
     "/schemes/{version_id}/criteria/extractions",
-    response_model=SchemeCriteriaExtractionRead,
+    response_model=ExtractionJobAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 def extract_scheme_criteria(
     version_id: uuid.UUID,
@@ -362,47 +361,23 @@ def extract_scheme_criteria(
     principal: Principal = Depends(get_principal),
     session: Session = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
-    storage: Storage = Depends(get_storage),
     registry: PromptRegistry = Depends(get_prompt_registry),
-    provider_calls: ProviderCallService = Depends(get_provider_calls),
-) -> SchemeCriteriaExtractionRead:
-    """Transcribe the scheme's printed mark points against one approved paper.
+) -> ExtractionJobAccepted:
+    """Queue a transcription against one approved blueprint and return its job.
 
-    Storing happens only for a transcription that covers every scoreable leaf
-    with exactly the paper's marks; a partial set is refused with the reasons a
-    person has to fix.
+    The transcription is refused unless it covers every scoreable leaf with the
+    paper's own marks; that check now runs at the end of the job, and the stored
+    rows remain unapproved until a person approves them.
     """
 
-    result = SchemeCriteriaService(
-        session, settings, storage, registry, provider_calls
-    ).extract(
+    creation = ExtractionJobService(session, settings, registry).create_criteria(
         principal,
         version_id,
         blueprint_version_id=payload.blueprint_version_id,
         prompt_version=payload.prompt_version,
+        idempotency_key=payload.idempotency_key,
     )
-    provider = result.provider
-    return SchemeCriteriaExtractionRead(
-        version=SchemeVersionRead.model_validate(result.version),
-        criteria=[SchemeCriterionRead.model_validate(row) for row in result.criteria],
-        coverage=result.coverage.describe(),
-        batches=[
-            ExtractionBatchRead.model_validate(outcome.describe())
-            for outcome in result.batches
-        ],
-        provider=ProviderCallSummary(
-            usage_id=provider.usage_id,
-            provider=provider.provider_name,
-            model=provider.response.model,
-            prompt_id=provider.prompt.prompt_id,
-            prompt_version=provider.prompt.version,
-            input_tokens=provider.response.usage.input_tokens,
-            output_tokens=provider.response.usage.output_tokens,
-            cached_tokens=provider.response.usage.cached_tokens,
-            cost_usd=float(provider.cost_usd) if provider.cost_usd is not None else None,
-            latency_ms=provider.response.latency_ms,
-        ),
-    )
+    return ExtractionJobAccepted(job=job_read(creation.job), created=creation.created)
 
 
 @router.post(
@@ -438,7 +413,8 @@ def approve_scheme_criteria(
 
 @router.post(
     "/exams/{exam_id}/blueprint/extractions",
-    response_model=BlueprintExtractionRead,
+    response_model=ExtractionJobAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 def extract_blueprint(
     exam_id: uuid.UUID,
@@ -446,38 +422,24 @@ def extract_blueprint(
     principal: Principal = Depends(get_principal),
     session: Session = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
-    storage: Storage = Depends(get_storage),
     registry: PromptRegistry = Depends(get_prompt_registry),
-    provider_calls: ProviderCallService = Depends(get_provider_calls),
-) -> BlueprintExtractionRead:
-    result = BlueprintExtractionService(
-        session, settings, storage, registry, provider_calls
-    ).extract(
+) -> ExtractionJobAccepted:
+    """Queue a blueprint reading and answer with its job immediately.
+
+    The reading itself happens in the worker: a long scheme is several provider
+    requests, and no browser should have to keep an HTTP request open for them.
+    The response is ``202`` with the job to poll; polling reads stored state and
+    never starts another request.
+    """
+
+    creation = ExtractionJobService(session, settings, registry).create_blueprint(
         principal,
         exam_id,
         payload.scheme_version_id,
         prompt_version=payload.prompt_version,
+        idempotency_key=payload.idempotency_key,
     )
-    provider = result.provider
-    return BlueprintExtractionRead(
-        blueprint=BlueprintRead.model_validate(result.blueprint),
-        batches=[
-            ExtractionBatchRead.model_validate(outcome.describe())
-            for outcome in result.batches
-        ],
-        provider=ProviderCallSummary(
-            usage_id=provider.usage_id,
-            provider=provider.provider_name,
-            model=provider.response.model,
-            prompt_id=provider.prompt.prompt_id,
-            prompt_version=provider.prompt.version,
-            input_tokens=provider.response.usage.input_tokens,
-            output_tokens=provider.response.usage.output_tokens,
-            cached_tokens=provider.response.usage.cached_tokens,
-            cost_usd=float(provider.cost_usd) if provider.cost_usd is not None else None,
-            latency_ms=provider.response.latency_ms,
-        ),
-    )
+    return ExtractionJobAccepted(job=job_read(creation.job), created=creation.created)
 
 
 @router.post(
@@ -513,3 +475,75 @@ def list_blueprint_overrides(
         BlueprintOverrideRead.model_validate(row)
         for row in BlueprintOverrideService(session).list(principal.tenant_id, exam_id)
     ]
+
+
+@router.get("/exams/{exam_id}/extractions", response_model=ExtractionJobDetailRead | None)
+def latest_extraction(
+    exam_id: uuid.UUID,
+    extraction_type: str = "BLUEPRINT",
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> ExtractionJobDetailRead | None:
+    """The newest job of this type for the exam, or null when none exists.
+
+    This is how a reloaded screen resumes showing a running extraction: the
+    engine, not the tab, remembers what is in flight.
+    """
+
+    found = ExtractionJobService(session, settings).latest_detail(
+        principal, exam_id, extraction_type.upper()
+    )
+    if found is None:
+        return None
+    job, batches, events = found
+    return job_detail(job, batches, events)
+
+
+@router.get("/extraction-jobs/{job_id}", response_model=ExtractionJobDetailRead)
+def get_extraction_job(
+    job_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> ExtractionJobDetailRead:
+    """The job's persisted stage, batches and transition log.
+
+    Read-only by construction: this is the endpoint the review screen polls while
+    it displays progress, so it can never start or repeat a provider request.
+    """
+
+    job, batches, events = ExtractionJobService(session, settings).detail(
+        principal, job_id
+    )
+    return job_detail(job, batches, events)
+
+
+@router.post("/extraction-jobs/{job_id}/cancel", response_model=ExtractionJobDetailRead)
+def cancel_extraction_job(
+    job_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> ExtractionJobDetailRead:
+    """Stop a queued or running extraction; stored batches are kept."""
+
+    service = ExtractionJobService(session, settings)
+    service.cancel(principal, job_id)
+    job, batches, events = service.detail(principal, job_id)
+    return job_detail(job, batches, events)
+
+
+@router.post("/extraction-jobs/{job_id}/retry", response_model=ExtractionJobDetailRead)
+def retry_extraction_job(
+    job_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> ExtractionJobDetailRead:
+    """Queue another attempt, re-reading only the batches that did not succeed."""
+
+    service = ExtractionJobService(session, settings)
+    service.retry(principal, job_id)
+    job, batches, events = service.detail(principal, job_id)
+    return job_detail(job, batches, events)

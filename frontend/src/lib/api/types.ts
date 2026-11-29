@@ -411,6 +411,111 @@ export type ExtractionBatch = {
   error: string | null
 }
 
+// A durable extraction job. The browser starts one and then polls it: the job
+// id, its stage and its batches all live on the engine, so a reload resumes
+// showing the same work instead of losing it.
+export type ExtractionJobBatch = {
+  number: number
+  first_page: number
+  last_page: number
+  pages: number[]
+  image_only_pages: number[]
+  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+  attempts: number
+  model: string | null
+  pool_id: string | null
+  provider_request_id: string | null
+  usage_id: string | null
+  input_tokens: number | null
+  output_tokens: number | null
+  duration_ms: number | null
+  prompt_version: number | null
+  prompt_hash: string | null
+  validation_status: string | null
+  started_at: string | null
+  finished_at: string | null
+  error_code: string | null
+  error: string | null
+}
+
+export type ExtractionJobEvent = {
+  from_state: string | null
+  to_state: string
+  detail: Record<string, unknown>
+  actor: string
+  created_at: string
+}
+
+export type ExtractionJob = {
+  id: string
+  extraction_type: 'BLUEPRINT' | 'CRITERIA'
+  state:
+    | 'QUEUED'
+    | 'VALIDATING'
+    | 'PLANNING'
+    | 'RUNNING'
+    | 'MERGING'
+    | 'VALIDATING_RESULT'
+    | 'SUCCEEDED'
+    | 'FAILED'
+    | 'CANCELLED'
+    | 'RETRY_WAIT'
+  progress: number
+  exam_id: string
+  scheme_version_id: string
+  blueprint_version_id: string | null
+  source_document_id: string | null
+  source_document_hash: string | null
+  fingerprint: string
+  prompt_id: string | null
+  prompt_version: number | null
+  prompt_hash: string | null
+  model: string | null
+  plan: Record<string, unknown>
+  batch_count: number
+  completed_batches: number
+  attempts: number
+  max_attempts: number
+  error_code: string | null
+  error_message: string | null
+  failure_class: string | null
+  retryable: boolean | null
+  retry_after: string | null
+  cancel_requested: boolean
+  result_blueprint_version_id: string | null
+  result_summary: Record<string, unknown>
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  updated_at: string | null
+}
+
+export type ExtractionJobDetail = ExtractionJob & {
+  batches: ExtractionJobBatch[]
+  events: ExtractionJobEvent[]
+}
+
+export type ExtractionJobAccepted = {
+  job: ExtractionJob
+  created: boolean
+  status: string
+}
+
+export type BlueprintReview = {
+  draft: Blueprint | null
+  approved: Blueprint | null
+  differences: {
+    draft_version?: number
+    approved_version?: number | null
+    added?: string[]
+    removed?: string[]
+    marks_changed?: { question_id: string; approved: number | null; draft: number | null }[]
+    total_marks?: { approved: number | null; draft: number | null }
+    page_provenance_changed?: boolean
+    identical?: boolean
+  }
+}
+
 export type SchemeCriteriaExtraction = {
   version: SchemeVersion
   criteria: SchemeCriterion[]

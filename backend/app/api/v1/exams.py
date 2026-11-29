@@ -33,6 +33,7 @@ from ...schemas.api import (
     WorkspaceRead,
 )
 from ...schemas.blueprint import BlueprintPut, BlueprintRead
+from ...schemas.extraction import BlueprintApprovalRequest, BlueprintReviewRead
 from ...services.classroom_access import allowed_course_ids
 from ...services.classroom_job_access import (
     require_assignment_access,
@@ -207,6 +208,84 @@ def get_blueprint(
     session: Session = Depends(get_db_session),
 ) -> BlueprintRead:
     blueprint = BlueprintService(session).get_latest(principal.tenant_id, exam_id)
+    return BlueprintRead.model_validate(blueprint)
+
+
+@router.get("/exams/{exam_id}/blueprints", response_model=list[BlueprintRead])
+def list_blueprint_versions(
+    exam_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+) -> list[BlueprintRead]:
+    """Every stored version of this exam's blueprint, newest first.
+
+    Superseded and older approved versions are kept and listed: preserving the
+    history is what lets a reviewer compare a draft with what marking used before.
+    """
+
+    return [
+        BlueprintRead.model_validate(row)
+        for row in BlueprintService(session).versions(principal.tenant_id, exam_id)
+    ]
+
+
+@router.get("/exams/{exam_id}/blueprint/draft", response_model=BlueprintRead)
+def get_blueprint_draft(
+    exam_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+) -> BlueprintRead:
+    """The newest extracted draft, which the approved read deliberately hides."""
+
+    draft = BlueprintService(session).latest_draft(principal.tenant_id, exam_id)
+    if draft is None:
+        raise AppError(
+            ErrorCode.NOT_FOUND, "This exam has no draft blueprint to review."
+        )
+    return BlueprintRead.model_validate(draft)
+
+
+@router.get("/exams/{exam_id}/blueprint/review", response_model=BlueprintReviewRead)
+def review_blueprint(
+    exam_id: uuid.UUID,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+) -> BlueprintReviewRead:
+    """The draft, the approved version and the difference between them."""
+
+    draft, approved, differences = BlueprintService(session).review(
+        principal.tenant_id, exam_id
+    )
+    return BlueprintReviewRead(
+        draft=BlueprintRead.model_validate(draft) if draft is not None else None,
+        approved=(
+            BlueprintRead.model_validate(approved) if approved is not None else None
+        ),
+        differences=differences,
+    )
+
+
+@router.post(
+    "/exams/{exam_id}/blueprint/versions/{version_id}/approval",
+    response_model=BlueprintRead,
+)
+def approve_blueprint_version(
+    exam_id: uuid.UUID,
+    version_id: uuid.UUID,
+    payload: BlueprintApprovalRequest,
+    principal: Principal = Depends(get_principal),
+    session: Session = Depends(get_db_session),
+) -> BlueprintRead:
+    """Approve one explicit draft version through the authorized gate.
+
+    The same rules apply whether this is called by the screen or by anything
+    else: a teacher role in the tenant, a canonical structure, a draft status,
+    and no newer approved version that the draft would roll back.
+    """
+
+    blueprint = BlueprintService(session).approve_version(
+        principal, exam_id, version_id, reason=payload.reason
+    )
     return BlueprintRead.model_validate(blueprint)
 
 

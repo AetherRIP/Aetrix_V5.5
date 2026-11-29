@@ -296,6 +296,13 @@ class HealthRead(BaseModel):
     status: str
     service: str
     version: str
+    #: Release provenance, present only for a build that shipped its metadata.
+    #: Nullable on purpose: an engine with no metadata file must say so rather
+    #: than repeat a commit id it cannot verify.
+    commit: str | None = None
+    release: str | None = None
+    built_at: str | None = None
+    migration_head: str | None = None
 
 
 class ReadinessRead(BaseModel):

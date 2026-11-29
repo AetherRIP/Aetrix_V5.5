@@ -280,6 +280,42 @@ class BlueprintRepository:
             .limit(1)
         )
 
+    def latest_draft(
+        self, tenant_id: uuid.UUID, exam_id: uuid.UUID
+    ) -> ExamBlueprintVersion | None:
+        """The most recent extracted/saved draft, which approval never hides.
+
+        ``latest_approved`` is what marking must use, so the review screen cannot
+        learn about a new draft from it: an approved version is returned even when
+        a newer draft exists.  This is the separate read that makes the draft
+        visible, and it never changes what marking sees.
+        """
+
+        return self.session.scalar(
+            select(ExamBlueprintVersion)
+            .where(
+                ExamBlueprintVersion.tenant_id == tenant_id,
+                ExamBlueprintVersion.exam_id == exam_id,
+                ExamBlueprintVersion.status == "DRAFT",
+            )
+            .order_by(ExamBlueprintVersion.version.desc())
+            .limit(1)
+        )
+
+    def versions(
+        self, tenant_id: uuid.UUID, exam_id: uuid.UUID
+    ) -> list[ExamBlueprintVersion]:
+        return list(
+            self.session.scalars(
+                select(ExamBlueprintVersion)
+                .where(
+                    ExamBlueprintVersion.tenant_id == tenant_id,
+                    ExamBlueprintVersion.exam_id == exam_id,
+                )
+                .order_by(ExamBlueprintVersion.version.desc())
+            )
+        )
+
     def next_version(self, tenant_id: uuid.UUID, exam_id: uuid.UUID) -> int:
         current = self.session.scalar(
             select(func.max(ExamBlueprintVersion.version)).where(

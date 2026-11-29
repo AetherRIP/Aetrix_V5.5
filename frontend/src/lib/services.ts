@@ -43,8 +43,9 @@ import type {
   RetentionSweep,
   ReportDetail,
   ReportRow,
-  ExtractionBatch,
-  SchemeCriteriaExtraction,
+  ExtractionJobAccepted,
+  ExtractionJobDetail,
+  BlueprintReview,
   SchemeCriterion,
   SchemeUpload,
   SchemeVersion,
@@ -356,12 +357,16 @@ export const examService = {
   ): Promise<ApiResult<SchemeVersion>> =>
     apiPost<SchemeVersion>(`/api/v1/schemes/${versionId}/revisions`, undefined, options),
 
+  /**
+   * Start a transcription and get its job back. The reading itself runs on the
+   * worker: the request returns in milliseconds, and the screen polls the job.
+   */
   extractSchemeCriteria: (
     versionId: string,
     blueprintVersionId: string,
     options?: Opts,
-  ): Promise<ApiResult<SchemeCriteriaExtraction>> =>
-    apiPost<SchemeCriteriaExtraction>(
+  ): Promise<ApiResult<ExtractionJobAccepted>> =>
+    apiPost<ExtractionJobAccepted>(
       `/api/v1/schemes/${versionId}/criteria/extractions`,
       { blueprint_version_id: blueprintVersionId },
       options,
@@ -371,10 +376,44 @@ export const examService = {
     examId: string,
     schemeVersionId: string,
     options?: Opts,
-  ): Promise<ApiResult<{ blueprint: Blueprint; batches?: ExtractionBatch[] }>> =>
-    apiPost<{ blueprint: Blueprint; batches?: ExtractionBatch[] }>(
+  ): Promise<ApiResult<ExtractionJobAccepted>> =>
+    apiPost<ExtractionJobAccepted>(
       `/api/v1/exams/${examId}/blueprint/extractions`,
       { scheme_version_id: schemeVersionId },
+      options,
+    ),
+
+  extractionJob: (jobId: string, options?: Opts): Promise<ApiResult<ExtractionJobDetail>> =>
+    apiGet<ExtractionJobDetail>(`/api/v1/extraction-jobs/${jobId}`, options),
+
+  latestExtraction: (
+    examId: string,
+    extractionType: 'BLUEPRINT' | 'CRITERIA',
+    options?: Opts,
+  ): Promise<ApiResult<ExtractionJobDetail | null>> =>
+    apiGet<ExtractionJobDetail | null>(
+      `/api/v1/exams/${examId}/extractions?extraction_type=${extractionType}`,
+      options,
+    ),
+
+  cancelExtraction: (jobId: string, options?: Opts): Promise<ApiResult<ExtractionJobDetail>> =>
+    apiPost<ExtractionJobDetail>(`/api/v1/extraction-jobs/${jobId}/cancel`, undefined, options),
+
+  retryExtraction: (jobId: string, options?: Opts): Promise<ApiResult<ExtractionJobDetail>> =>
+    apiPost<ExtractionJobDetail>(`/api/v1/extraction-jobs/${jobId}/retry`, undefined, options),
+
+  blueprintReview: (examId: string, options?: Opts): Promise<ApiResult<BlueprintReview>> =>
+    apiGet<BlueprintReview>(`/api/v1/exams/${examId}/blueprint/review`, options),
+
+  approveBlueprintVersion: (
+    examId: string,
+    versionId: string,
+    reason: string,
+    options?: Opts,
+  ): Promise<ApiResult<Blueprint>> =>
+    apiPost<Blueprint>(
+      `/api/v1/exams/${examId}/blueprint/versions/${versionId}/approval`,
+      { reason },
       options,
     ),
 }

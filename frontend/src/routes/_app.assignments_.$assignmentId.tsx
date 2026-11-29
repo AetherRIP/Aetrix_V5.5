@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { DataState } from '../components/app/DataState'
 import { Panel } from '../components/app/PageBlocks'
@@ -9,7 +9,9 @@ import { useCapability } from '../lib/capabilities'
 import type {
   Assignment,
   Blueprint,
-  ExtractionBatch,
+  BlueprintReview,
+  ExtractionJobBatch,
+  ExtractionJobDetail,
   Job,
   SchemeCriterion,
   SchemeVersion,
@@ -32,6 +34,18 @@ export const Route = createFileRoute('/_app/assignments_/$assignmentId')({
 
 type Tab = 'overview' | 'scheme' | 'submissions'
 type UploadOutcome = { file: string; ok: boolean; message: string }
+
+// A job in one of these states is still owned by the worker, so the screen keeps
+// polling it. A finished or cancelled job is never polled again.
+const ACTIVE_EXTRACTION_STATES = new Set([
+  'QUEUED',
+  'VALIDATING',
+  'PLANNING',
+  'RUNNING',
+  'MERGING',
+  'VALIDATING_RESULT',
+  'RETRY_WAIT',
+])
 
 function AssignmentDetail() {
   const { assignmentId } = Route.useParams()
@@ -95,9 +109,12 @@ function AssignmentDetail() {
   const [criterionText, setCriterionText] = useState('')
   const [criterionAnswer, setCriterionAnswer] = useState('')
   const [editingCriterion, setEditingCriterion] = useState<string | null>(null)
-  // What the last extraction actually read: one row per provider request.  A
-  // long scheme is split into batches, so "extracted" alone would hide how.
-  const [batches, setBatches] = useState<ExtractionBatch[]>([])
+  // Extraction runs on the engine, not in this tab. The job, its stage and each
+  // batch are persisted, so the screen polls them: a reload, a navigation or a
+  // restarted browser finds the same work instead of losing it.
+  const [blueprintJob, setBlueprintJob] = useState<ExtractionJobDetail | null>(null)
+  const [criteriaJob, setCriteriaJob] = useState<ExtractionJobDetail | null>(null)
+  const [review, setReview] = useState<BlueprintReview | null>(null)
 
   const approvedScheme =
     schemesState.state === 'ok'
@@ -133,7 +150,95 @@ function AssignmentDetail() {
       blueprint?.status === 'APPROVED' &&
       !reviewScheme.criteria_approved_at,
   )
+  async function refreshReview() {
+    if (!examId || !session.token) return
+    const result = await examService.blueprintReview(examId, { token: session.token })
+    if (result.status === 'ok') setReview(result.data)
+  }
+
+  // Recover the newest job after a reload. The engine answers from stored rows;
+  // the tab never pretends to remember what it cannot know.
+  useEffect(() => {
+    if (!examId || !session.token) return
+    const token = session.token
+    let alive = true
+    void examService.latestExtraction(examId, 'BLUEPRINT', { token }).then((result) => {
+      if (alive && result.status === 'ok' && result.data) setBlueprintJob(result.data)
+    })
+    void examService.latestExtraction(examId, 'CRITERIA', { token }).then((result) => {
+      if (alive && result.status === 'ok' && result.data) setCriteriaJob(result.data)
+    })
+    void examService.blueprintReview(examId, { token }).then((result) => {
+      if (alive && result.status === 'ok') setReview(result.data)
+    })
+    return () => {
+      alive = false
+    }
+  }, [examId, session.token])
+
+  // Poll while a job is still owned by the worker. The interval reads stored
+  // state only: progress polling can never start another provider request.
+  useEffect(() => {
+    if (!session.token) return
+    const active = [blueprintJob, criteriaJob].find(
+      (job): job is ExtractionJobDetail =>
+        Boolean(job) && ACTIVE_EXTRACTION_STATES.has(job!.state),
+    )
+    if (!active) return
+    const token = session.token
+    const jobId = active.id
+    const exam = examId
+    const timer = window.setInterval(() => {
+      void examService.extractionJob(jobId, { token }).then((result) => {
+        if (result.status !== 'ok') return
+        const detail = result.data
+        if (detail.extraction_type === 'CRITERIA') {
+          setCriteriaJob(detail)
+          if (detail.state === 'SUCCEEDED') {
+            reloadCriteria()
+            reloadSchemes()
+          }
+          return
+        }
+        setBlueprintJob(detail)
+        if (detail.state === 'SUCCEEDED') {
+          reloadBlueprint()
+          if (exam) {
+            void examService.blueprintReview(exam, { token }).then((next) => {
+              if (next.status === 'ok') setReview(next.data)
+            })
+          }
+        }
+      })
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [
+    blueprintJob,
+    criteriaJob,
+    examId,
+    reloadBlueprint,
+    reloadCriteria,
+    reloadSchemes,
+    session.token,
+  ])
+
   const jobs = jobsState.state === 'ok' ? jobsState.data : []
+  // Whichever extraction was touched last is the one the screen reports on.
+  const extractionJob =
+    blueprintJob && criteriaJob
+      ? new Date(criteriaJob.updated_at ?? criteriaJob.created_at) >
+        new Date(blueprintJob.updated_at ?? blueprintJob.created_at)
+        ? criteriaJob
+        : blueprintJob
+      : (criteriaJob ?? blueprintJob)
+  const extractionJobActive = Boolean(
+    extractionJob && ACTIVE_EXTRACTION_STATES.has(extractionJob.state),
+  )
+  const extractionJobRetryable = Boolean(
+    extractionJob &&
+      (extractionJob.state === 'FAILED' || extractionJob.state === 'RETRY_WAIT') &&
+      extractionJob.retryable !== false,
+  )
   const jobsBySubmission = new Map(
     jobs
       .filter((job) => job.assignment_id === assignmentId)
@@ -205,27 +310,20 @@ function AssignmentDetail() {
     if (!session.token || !reviewScheme || !blueprint || blueprint.status !== 'APPROVED') return
     setBusy(true)
     setMessage(
-      'Extracting the printed mark points. A long scheme is read in batches of up to ' +
-        '24 original pages and merged when every batch finishes.',
+      'Queued the criteria transcription. It runs on the engine: a long scheme is ' +
+        'read in batches of up to 24 original pages, so this page can be reloaded ' +
+        'while it works.',
     )
     const result = await examService.extractSchemeCriteria(reviewScheme.id, blueprint.id, {
       token: session.token,
     })
     setBusy(false)
     if (result.status === 'ok') {
-      const { coverage } = result.data
-      const read = result.data.batches ?? []
-      setBatches(read)
+      setCriteriaJob({ ...result.data.job, batches: [], events: [] })
       setMessage(
-        `Transcribed ${result.data.criteria.length} mark points covering ` +
-          `${coverage.questions} questions and ${coverage.total_criteria} of ` +
-          `${coverage.total_expected} marks` +
-          (read.length > 1
-            ? `, read in ${read.length} batches and merged in page order.`
-            : '.') +
-          ' Review them, then approve.',
+        `Transcription queued against blueprint v${blueprint.version}. ` +
+          'Follow its batches below; the criteria stay unapproved until you review them.',
       )
-      reloadCriteria()
     } else {
       setMessage(result.reason)
     }
@@ -344,42 +442,72 @@ function AssignmentDetail() {
     if (!examId || !session.token || !approvedScheme) return
     setBusy(true)
     setMessage(
-      'Extracting the question structure. A long scheme is read in batches of up to ' +
-        '24 original pages and merged when every batch finishes.',
+      'Queued the blueprint extraction. The engine reads the scheme in the ' +
+        'background, so this page can be reloaded while it works.',
     )
     const result = await examService.extract(examId, approvedScheme.id, { token: session.token })
     setBusy(false)
     if (result.status === 'ok') {
-      const read = result.data.batches ?? []
-      setBatches(read)
+      setBlueprintJob({ ...result.data.job, batches: [], events: [] })
       setMessage(
-        'Blueprint extracted as a draft' +
-          (read.length > 1 ? ` from ${read.length} batches` : '') +
-          '. Check the question marks, then approve it.',
+        result.data.created
+          ? 'Blueprint extraction queued. Its draft will appear below for review when the ' +
+              'batches finish; approval stays a separate, explicit act.'
+          : 'This extraction is already queued; showing the job that exists.',
       )
-      reloadBlueprint()
     } else {
       setMessage(result.reason)
     }
   }
 
-  async function approveBlueprint() {
-    if (!examId || !session.token || !blueprint || !approvalReason.trim()) return
+  async function approveDraft() {
+    if (!examId || !session.token || !review?.draft) return
     setBusy(true)
     setMessage(null)
-    const result = await examService.putBlueprint(
+    const draft = review.draft
+    const result = await examService.approveBlueprintVersion(
       examId,
-      { structure: blueprint.structure, approve: true, reason: approvalReason.trim() },
+      draft.id,
+      approvalReason.trim(),
       { token: session.token },
     )
     setBusy(false)
     if (result.status === 'ok') {
-      setMessage('Blueprint approved. Marking can now use this question structure.')
+      setMessage(
+        `Blueprint v${result.data.version} approved. Marking now uses this question ` +
+          'structure; the previous version is kept in the history.',
+      )
       reloadBlueprint()
       reloadAssignment()
+      void refreshReview()
     } else {
       setMessage(result.reason)
     }
+  }
+
+  async function cancelExtraction(jobId: string) {
+    if (!session.token) return
+    setBusy(true)
+    setMessage(null)
+    const result = await examService.cancelExtraction(jobId, { token: session.token })
+    setBusy(false)
+    setMessage(result.status === 'ok' ? 'Extraction cancelled.' : result.reason)
+  }
+
+  async function retryExtraction(jobId: string) {
+    if (!session.token) return
+    setBusy(true)
+    setMessage(null)
+    const result = await examService.retryExtraction(jobId, { token: session.token })
+    setBusy(false)
+    if (result.status !== 'ok') {
+      setMessage(result.reason)
+      return
+    }
+    const detail = result.data
+    if (detail.extraction_type === 'CRITERIA') setCriteriaJob(detail)
+    else setBlueprintJob(detail)
+    setMessage('Retry queued. Batches that already succeeded are reused, not paid for again.')
   }
 
   async function uploadSubmissions(event: React.ChangeEvent<HTMLInputElement>) {
@@ -682,10 +810,11 @@ function AssignmentDetail() {
                 <button
                   type="button"
                   className="btn btn--small btn--outline"
-                  disabled={busy || !blueprint || blueprint.status === 'APPROVED' || !approvalReason.trim()}
-                  onClick={() => void approveBlueprint()}
+                  disabled={busy || !review?.draft || !approvalReason.trim()}
+                  onClick={() => void approveDraft()}
+                  title="Approve the extracted draft shown below, not the version already in use"
                 >
-                  Approve blueprint
+                  Approve draft{review?.draft ? ` v${review.draft.version}` : ''}
                 </button>
                 <span className="mono app-hint">
                   {blueprint ? `Current: ${blueprint.status} v${blueprint.version}` : 'No blueprint yet'}
@@ -693,53 +822,248 @@ function AssignmentDetail() {
               </div>
             </Panel>
 
-            {batches.length ? (
+            {extractionJob ? (
               <Panel
-                title="Extraction batches"
-                note={`${batches.length} request(s), original page numbers preserved`}
+                title="Extraction job"
+                note={`${extractionJob.extraction_type} · ${extractionJob.state} · ${extractionJob.batch_count} batch(es)`}
               >
                 <p className="app-card__body">
-                  A scheme longer than one request is read in batches of up to 24 original
-                  pages and merged deterministically. The state below is what the engine
-                  recorded for each request; a failed batch leaves the scheme incomplete.
+                  This work runs on the engine, not in this tab. The job, every batch and
+                  each stored reply are persisted, so reloading this page, navigating away
+                  or restarting the browser shows the same job. A batch that succeeded is
+                  never requested again; a retry re-reads only the batches that failed.
+                  Progress is counted from stored batch rows — no estimate is invented.
+                </p>
+                <dl>
+                  <div>
+                    <dt>Job</dt>
+                    <dd className="mono">{extractionJob.id.slice(0, 8)}</dd>
+                  </div>
+                  <div>
+                    <dt>Stage</dt>
+                    <dd>
+                      <span
+                        className="chip app-chip"
+                        data-tone={extractionJob.state === 'SUCCEEDED' ? 'ok' : 'attention'}
+                      >
+                        {extractionJob.state}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Batches completed</dt>
+                    <dd className="mono">
+                      {extractionJob.completed_batches} / {extractionJob.batch_count}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Attempts</dt>
+                    <dd className="mono">
+                      {extractionJob.attempts} of {extractionJob.max_attempts}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Prompt</dt>
+                    <dd className="mono">
+                      {extractionJob.prompt_id ?? '—'} v{extractionJob.prompt_version ?? '—'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Started</dt>
+                    <dd className="mono">
+                      {extractionJob.started_at
+                        ? new Date(extractionJob.started_at).toLocaleString()
+                        : 'queued'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Last update</dt>
+                    <dd className="mono">
+                      {extractionJob.updated_at
+                        ? new Date(extractionJob.updated_at).toLocaleString()
+                        : '—'}
+                    </dd>
+                  </div>
+                  {extractionJob.error_message ? (
+                    <div>
+                      <dt>Failure</dt>
+                      <dd>
+                        {extractionJob.error_message}
+                        {extractionJob.retry_after
+                          ? ` Retrying after ${new Date(extractionJob.retry_after).toLocaleTimeString()}.`
+                          : ''}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+                <div className="app-inline-actions">
+                  {extractionJobActive ? (
+                    <button
+                      type="button"
+                      className="btn btn--small btn--outline"
+                      disabled={busy}
+                      onClick={() => void cancelExtraction(extractionJob.id)}
+                    >
+                      Cancel extraction
+                    </button>
+                  ) : null}
+                  {extractionJobRetryable ? (
+                    <button
+                      type="button"
+                      className="btn btn--small btn--outline"
+                      disabled={busy}
+                      onClick={() => void retryExtraction(extractionJob.id)}
+                    >
+                      Retry failed batches
+                    </button>
+                  ) : null}
+                </div>
+                {extractionJob.batches.length ? (
+                  <div className="table-scroll">
+                    <table className="data-table">
+                      <caption className="visually-hidden">Extraction batches</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Batch</th>
+                          <th scope="col">Original pages</th>
+                          <th scope="col">Image-only pages</th>
+                          <th scope="col">State</th>
+                          <th scope="col">Attempts</th>
+                          <th scope="col">Model</th>
+                          <th scope="col">Duration</th>
+                          <th scope="col">Key pool</th>
+                          <th scope="col">Error</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {extractionJob.batches.map((batch: ExtractionJobBatch) => (
+                          <tr key={batch.number}>
+                            <td className="mono">{batch.number}</td>
+                            <td className="mono">
+                              {batch.pages.length
+                                ? `${batch.pages[0]}–${batch.pages[batch.pages.length - 1]}`
+                                : '—'}
+                            </td>
+                            <td className="mono">
+                              {batch.image_only_pages.length
+                                ? batch.image_only_pages.join(', ')
+                                : '—'}
+                            </td>
+                            <td>
+                              <span
+                                className="chip app-chip"
+                                data-tone={batch.state === 'SUCCEEDED' ? 'ok' : 'attention'}
+                              >
+                                {batch.state}
+                              </span>
+                            </td>
+                            <td className="mono">{batch.attempts}</td>
+                            <td className="mono">{batch.model ?? '—'}</td>
+                            <td className="mono">
+                              {batch.duration_ms === null ? '—' : `${batch.duration_ms} ms`}
+                            </td>
+                            <td className="mono">{batch.pool_id ?? '—'}</td>
+                            <td>{batch.error ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+              </Panel>
+            ) : null}
+
+            {review?.draft ? (
+              <Panel
+                title="Blueprint draft for review"
+                note={
+                  review.approved
+                    ? `Draft v${review.draft.version} · approved v${review.approved.version} is in use`
+                    : `Draft v${review.draft.version} · nothing approved yet`
+                }
+              >
+                <p className="app-card__body">
+                  This is the latest extracted draft, shown beside the version marking
+                  currently uses. Approving it is a separate act and only replaces that
+                  version when you confirm below; earlier versions are kept.
+                </p>
+                <dl>
+                  <div>
+                    <dt>Draft</dt>
+                    <dd className="mono">
+                      v{review.draft.version} · {review.draft.status} ·{' '}
+                      {review.draft.structure.questions.length} question(s) ·{' '}
+                      {review.draft.total_marks} marks
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Approved now</dt>
+                    <dd className="mono">
+                      {review.approved
+                        ? `v${review.approved.version} · ${review.approved.total_marks} marks`
+                        : 'none'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Extracted</dt>
+                    <dd className="mono">{new Date(review.draft.created_at).toLocaleString()}</dd>
+                  </div>
+                </dl>
+                <p className="app-card__body">
+                  {review.differences.identical
+                    ? 'The draft is identical to the approved version.'
+                    : [
+                        review.differences.added?.length
+                          ? `Added: ${review.differences.added.join(', ')}.`
+                          : null,
+                        review.differences.removed?.length
+                          ? `Removed: ${review.differences.removed.join(', ')}.`
+                          : null,
+                        review.differences.marks_changed?.length
+                          ? `Marks changed: ${review.differences.marks_changed
+                              .map((change) => `${change.question_id} ${change.approved}→${change.draft}`)
+                              .join(', ')}.`
+                          : null,
+                        review.differences.total_marks
+                          ? `Total marks: ${review.differences.total_marks.approved ?? '—'} → ${review.differences.total_marks.draft ?? '—'}.`
+                          : null,
+                        review.differences.page_provenance_changed
+                          ? 'The batch page plan differs from the approved extraction.'
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' ') || 'No difference from the approved version.'}
                 </p>
                 <div className="table-scroll">
                   <table className="data-table">
-                    <caption className="visually-hidden">Extraction batches</caption>
+                    <caption className="visually-hidden">Draft blueprint questions</caption>
                     <thead>
                       <tr>
-                        <th scope="col">Batch</th>
-                        <th scope="col">Original pages</th>
-                        <th scope="col">State</th>
-                        <th scope="col">Attempts</th>
-                        <th scope="col">Model</th>
-                        <th scope="col">Duration</th>
-                        <th scope="col">Key pool</th>
+                        <th scope="col">Question</th>
+                        <th scope="col">Marks</th>
+                        <th scope="col">Excluded</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {batches.map((batch) => (
-                        <tr key={batch.number}>
-                          <td className="mono">{batch.number}</td>
-                          <td className="mono">
-                            {batch.pages.length
-                              ? `${batch.pages[0]}–${batch.pages[batch.pages.length - 1]}`
-                              : '—'}
-                          </td>
-                          <td>
-                            <span
-                              className="chip app-chip"
-                              data-tone={batch.state === 'SUCCEEDED' ? 'ok' : 'attention'}
-                            >
-                              {batch.state}
-                            </span>
-                          </td>
-                          <td className="mono">{batch.attempts}</td>
-                          <td className="mono">{batch.model ?? '—'}</td>
-                          <td className="mono">{batch.duration_ms} ms</td>
-                          <td className="mono">{batch.pool_id ?? '—'}</td>
-                        </tr>
-                      ))}
+                      {review.draft.structure.questions.flatMap((question) =>
+                        question.subquestions.length
+                          ? question.subquestions.map((sub) => (
+                              <tr key={sub.question_id}>
+                                <td className="mono">{sub.question_id}</td>
+                                <td className="mono">{sub.max_marks}</td>
+                                <td>{sub.excluded ? sub.exclusion_reason ?? 'yes' : '—'}</td>
+                              </tr>
+                            ))
+                          : [
+                              <tr key={question.question_id}>
+                                <td className="mono">{question.question_id}</td>
+                                <td className="mono">{question.max_marks}</td>
+                                <td>
+                                  {question.excluded ? question.exclusion_reason ?? 'yes' : '—'}
+                                </td>
+                              </tr>,
+                            ],
+                      )}
                     </tbody>
                   </table>
                 </div>

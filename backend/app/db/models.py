@@ -39,6 +39,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from ..jobs.states import JobState
 from .base import Base, TenantScoped, TimestampMixin, UUIDPrimaryKey
 
+# Imported for registration: the extraction-job tables live in their own module
+# so the job-state vocabulary stays next to the extraction code that owns it.
+from .extraction_models import ExtractionBatch, ExtractionJob, ExtractionJobEvent  # noqa: F401
+
 JOB_STATES_SQL = ", ".join(f"'{state.value}'" for state in JobState)
 
 

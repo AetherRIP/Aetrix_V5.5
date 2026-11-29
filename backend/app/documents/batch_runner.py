@@ -254,9 +254,36 @@ def run_batch_plan(
     """
 
     plan.validate()
-    if not plan.batches:
+    return run_batches(
+        plan.batches,
+        execute=execute,
+        concurrency=concurrency,
+        max_attempts=max_attempts,
+        limiter=limiter,
+        sleep=sleep,
+    )
+
+
+def run_batches(
+    batches: Sequence[PlannedBatch],
+    *,
+    execute: Callable[[PlannedBatch], BatchExecution],
+    concurrency: int,
+    max_attempts: int = 1,
+    limiter: threading.BoundedSemaphore | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[BatchOutcome]:
+    """Run a subset of an already-validated plan's batches concurrently.
+
+    A resumed extraction has some batches stored and only the rest to read, so
+    the dispatcher has to accept a subset.  The subset is built by the caller
+    from a plan that was validated as a whole, so coverage is still checked
+    exactly once, against the whole document.
+    """
+
+    if not batches:
         return []
-    workers = max(1, min(int(concurrency), len(plan.batches)))
+    workers = max(1, min(int(concurrency), len(batches)))
     outcomes: dict[int, BatchOutcome] = {}
     collected = threading.Lock()
 
@@ -272,18 +299,18 @@ def run_batch_plan(
             outcomes[batch.number] = outcome
 
     if workers == 1:
-        for batch in plan.batches:
+        for batch in batches:
             run(batch)
     else:
         with ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="aetrix-extraction-batch"
         ) as pool:
-            futures = [pool.submit(run, batch) for batch in plan.batches]
+            futures = [pool.submit(run, batch) for batch in batches]
             for future in futures:
                 # ``run`` records failures itself; this only surfaces a bug in
                 # the runner, which must not be mistaken for a provider failure.
                 future.result()
-    return [outcomes[batch.number] for batch in plan.batches]
+    return [outcomes[batch.number] for batch in batches]
 
 
 def failed_outcomes(outcomes: Sequence[BatchOutcome]) -> list[BatchOutcome]:

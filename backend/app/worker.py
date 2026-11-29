@@ -261,6 +261,47 @@ def _start_classroom_monitoring(
     return thread
 
 
+def _start_extraction(
+    session_factory: Any, settings: Settings, stop: threading.Event
+) -> threading.Thread:
+    """Run the scheme-extraction loop beside the marking workers.
+
+    Extraction and marking share this process, its database and its configuration,
+    but not their coordination: each claims its own table with its own lease, so a
+    slow 34-page scheme can never hold up a marking job and a crashed worker's
+    extraction is reclaimed by the same reaper discipline marking uses.
+    """
+
+    from .documents.extraction_runner import ExtractionJobRunner
+    from .prompts.registry import PromptRegistry
+    from .providers.factory import build_provider
+    from .storage import build_storage
+
+    runner = ExtractionJobRunner(
+        session_factory=session_factory,
+        settings=settings,
+        storage=build_storage(settings),
+        registry=PromptRegistry(settings.provider.prompt_root),
+        provider=build_provider(settings),
+        worker_id=f"{socket.gethostname()}-{getpid()}-extraction",
+        stop_event=stop,
+    )
+    thread = threading.Thread(
+        target=runner.run_forever, name="aetrix-extraction", daemon=False
+    )
+    thread.start()
+    log.info(
+        "extraction worker started",
+        extra={
+            "extra_fields": {
+                "max_parallel_batches": settings.extraction.max_parallel_batches,
+                "max_parallel_extractions": settings.extraction.max_parallel_extractions,
+            }
+        },
+    )
+    return thread
+
+
 def run(settings: Settings | None = None) -> int:
     resolved = settings or get_settings()
     configure_logging("DEBUG" if resolved.debug else "INFO", json_output=True)
@@ -286,6 +327,7 @@ def run(settings: Settings | None = None) -> int:
     heartbeat = _start_heartbeat(session_factory, resolved, stop)
     quota_sync = _start_google_quota_sync(session_factory, resolved, stop)
     classroom_monitor = _start_classroom_monitoring(session_factory, resolved, stop)
+    extraction = _start_extraction(session_factory, resolved, stop)
 
     threads: list[threading.Thread] = []
     for index in range(resolved.worker.concurrency):
@@ -316,6 +358,7 @@ def run(settings: Settings | None = None) -> int:
 
     for thread in threads:
         thread.join()
+    extraction.join()
     heartbeat.join(timeout=2.0)
     if quota_sync is not None:
         quota_sync.join(timeout=2.0)

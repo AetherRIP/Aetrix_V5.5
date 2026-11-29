@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from .. import ENGINE_NAME, __version__
 from ..core.config import Settings, get_settings
 from ..core.errors import ErrorCode
+from ..core.release import release_field
 from ..db.session import get_db_session
 from ..schemas.api import HealthRead, ReadinessRead
 from ..schemas.status import SystemStatusRead
@@ -30,7 +31,21 @@ def health() -> HealthRead:
 
 @router.get("/version", response_model=HealthRead)
 def version(settings: Settings = Depends(get_settings)) -> HealthRead:
-    return HealthRead(status=settings.env.value, service=ENGINE_NAME, version=__version__)
+    """Environment, engine version and the release's own provenance.
+
+    ``commit`` and ``release`` are read from the artifact's metadata file, so they
+    describe the code that is running rather than the code someone meant to run.
+    """
+
+    return HealthRead(
+        status=settings.env.value,
+        service=ENGINE_NAME,
+        version=__version__,
+        commit=release_field("commit"),
+        release=release_field("release"),
+        built_at=release_field("built_at"),
+        migration_head=release_field("migration_head"),
+    )
 
 
 @router.get("/status", response_model=SystemStatusRead)

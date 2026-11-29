@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -261,6 +262,24 @@ class CriteriaExtractionResult:
     plan: PagePlan | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedCriteria:
+    """Everything a transcription needs, resolved before the first paid request.
+
+    The durable job validates and plans once (``prepare``), stores each batch's
+    reply as it lands, and merges only afterwards (``finalize``), so a resumed
+    job reuses the batches it already paid for.
+    """
+
+    principal: Principal
+    version: MarkSchemeVersion
+    scheme: MarkScheme
+    blueprint: ExamBlueprintVersion
+    document: Any
+    plan: PagePlan
+    prompt_version: int | None
+
+
 class SchemeCriteriaService:
     def __init__(
         self,
@@ -310,14 +329,16 @@ class SchemeCriteriaService:
         )
 
     # -- extraction ------------------------------------------------------
-    def extract(
+    def prepare(
         self,
         principal: Principal,
         version_id: uuid.UUID,
         *,
         blueprint_version_id: uuid.UUID,
         prompt_version: int | None = None,
-    ) -> CriteriaExtractionResult:
+    ) -> PreparedCriteria:
+        """Validate the request and plan its batches, spending nothing."""
+
         ensure_exam_manager(principal)
         version, scheme = self._version_and_scheme(principal.tenant_id, version_id)
         if version.status == "SUPERSEDED":
@@ -331,12 +352,49 @@ class SchemeCriteriaService:
         document = self._scheme_document(principal.tenant_id, scheme)
 
         plan = self._plan(document, principal.tenant_id)
-        outcomes = self._read(
-            plan,
+        return PreparedCriteria(
+            principal=principal,
+            version=version,
+            scheme=scheme,
             blueprint=blueprint,
+            document=document,
+            plan=plan,
+            prompt_version=prompt_version,
+        )
+
+    def extract(
+        self,
+        principal: Principal,
+        version_id: uuid.UUID,
+        *,
+        blueprint_version_id: uuid.UUID,
+        prompt_version: int | None = None,
+    ) -> CriteriaExtractionResult:
+        """Transcribe every batch in this call against the approved blueprint."""
+
+        prepared = self.prepare(
+            principal,
+            version_id,
+            blueprint_version_id=blueprint_version_id,
+            prompt_version=prompt_version,
+        )
+        outcomes = self._read(
+            prepared.plan,
+            blueprint=prepared.blueprint,
             tenant_id=principal.tenant_id,
             prompt_version=prompt_version,
         )
+        return self.finalize(prepared, outcomes)
+
+    def finalize(
+        self, prepared: PreparedCriteria, outcomes: Sequence[BatchOutcome]
+    ) -> CriteriaExtractionResult:
+        """Merge the stored replies, validate coverage, and store the rows."""
+
+        principal = prepared.principal
+        version = prepared.version
+        blueprint = prepared.blueprint
+        plan = prepared.plan
         failed = [outcome for outcome in outcomes if not outcome.succeeded]
         if failed:
             raise self._batch_refusal(plan, outcomes, failed)
@@ -933,34 +991,14 @@ class SchemeCriteriaService:
         """
 
         settings = self.settings
-        provider = self.provider_calls.provider
-        registry = self.registry
-        acquire_lock = extraction_acquire_lock()
 
         def execute(batch: PlannedBatch) -> BatchExecution:
-            inputs = self._batch_inputs(plan, batch, blueprint)
-            with self.session_factory() as session:
-                calls = ProviderCallService(
-                    session,
-                    settings,
-                    provider,
-                    registry,
-                    acquire_lock=acquire_lock,
-                )
-                result = calls.call(
-                    tenant_id=tenant_id,
-                    purpose=PURPOSE,
-                    prompt_id=PROMPT_ID,
-                    inputs=tuple(inputs),
-                    prompt_version=prompt_version,
-                    response_schema=criteria_response_schema(),
-                    max_output_tokens=32768,
-                )
-            return BatchExecution(
-                payload=payload_from(
-                    result, label="A batch of the criteria transcription"
-                ),
-                provider=result,
+            return self.execute_batch(
+                plan,
+                batch,
+                blueprint=blueprint,
+                tenant_id=tenant_id,
+                prompt_version=prompt_version,
             )
 
         return run_batch_plan(
@@ -969,6 +1007,45 @@ class SchemeCriteriaService:
             concurrency=settings.extraction.max_parallel_batches,
             max_attempts=settings.extraction.batch_max_attempts,
             limiter=extraction_limiter(settings.extraction.max_parallel_extractions),
+        )
+
+    def execute_batch(
+        self,
+        plan: PagePlan,
+        batch: PlannedBatch,
+        *,
+        blueprint: ExamBlueprintVersion,
+        tenant_id: uuid.UUID,
+        prompt_version: int | None,
+        session: Session | None = None,
+    ) -> BatchExecution:
+        """One transcription request, on a session the caller may own."""
+
+        inputs = self._batch_inputs(plan, batch, blueprint)
+        target = session if session is not None else self.session_factory()
+        try:
+            calls = ProviderCallService(
+                target,
+                self.settings,
+                self.provider_calls.provider,
+                self.registry,
+                acquire_lock=extraction_acquire_lock(),
+            )
+            result = calls.call(
+                tenant_id=tenant_id,
+                purpose=PURPOSE,
+                prompt_id=PROMPT_ID,
+                inputs=tuple(inputs),
+                prompt_version=prompt_version,
+                response_schema=criteria_response_schema(),
+                max_output_tokens=32768,
+            )
+        finally:
+            if session is None:
+                target.close()
+        return BatchExecution(
+            payload=payload_from(result, label="A batch of the criteria transcription"),
+            provider=result,
         )
 
     @staticmethod

@@ -68,6 +68,23 @@ class ExtractionResult:
     plan: PagePlan | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedBlueprint:
+    """Everything a reading needs, resolved before the first paid request.
+
+    It is a separate object because the durable job splits the reading in two:
+    the worker validates and plans once (``prepare``), then stores every batch
+    reply as it lands, and only then merges (``finalize``).  Keeping the two
+    halves apart is what lets a resumed job reuse what it already paid for.
+    """
+
+    principal: Principal
+    exam_id: uuid.UUID
+    document: Any
+    plan: PagePlan
+    prompt_version: int | None
+
+
 def blueprint_response_schema() -> dict[str, Any]:
     """A small OpenAPI-subset schema accepted by Gemini's responseSchema field."""
     subquestion = {
@@ -170,14 +187,16 @@ class BlueprintExtractionService:
         self.schemes = MarkSchemeRepository(session)
         self.documents = DocumentService(session, settings, storage)
 
-    def extract(
+    def prepare(
         self,
         principal: Principal,
         exam_id: uuid.UUID,
         scheme_version_id: uuid.UUID,
         *,
         prompt_version: int | None = None,
-    ) -> ExtractionResult:
+    ) -> PreparedBlueprint:
+        """Validate the request and plan its requests, spending nothing."""
+
         ensure_exam_manager(principal)
         version = self.schemes.get_version(principal.tenant_id, scheme_version_id)
         if version is None:
@@ -200,11 +219,43 @@ class BlueprintExtractionService:
             )
         images = self.documents.page_images(principal.tenant_id, document.id)
         plan = self._plan(images)
+        return PreparedBlueprint(
+            principal=principal,
+            exam_id=exam_id,
+            document=document,
+            plan=plan,
+            prompt_version=prompt_version,
+        )
+
+    def extract(
+        self,
+        principal: Principal,
+        exam_id: uuid.UUID,
+        scheme_version_id: uuid.UUID,
+        *,
+        prompt_version: int | None = None,
+    ) -> ExtractionResult:
+        """Read every batch in this call and store the draft it describes."""
+
+        prepared = self.prepare(
+            principal, exam_id, scheme_version_id, prompt_version=prompt_version
+        )
         outcomes = self._read(
-            plan,
+            prepared.plan,
             tenant_id=principal.tenant_id,
             prompt_version=prompt_version,
         )
+        return self.finalize(prepared, outcomes)
+
+    def finalize(
+        self, prepared: PreparedBlueprint, outcomes: Sequence[BatchOutcome]
+    ) -> ExtractionResult:
+        """Merge the batches that came back and store the draft, or refuse."""
+
+        principal = prepared.principal
+        exam_id = prepared.exam_id
+        document = prepared.document
+        plan = prepared.plan
         failed = [outcome for outcome in outcomes if not outcome.succeeded]
         if failed:
             raise self._batch_refusal(plan, outcomes, failed)
@@ -330,30 +381,14 @@ class BlueprintExtractionService:
         """
 
         settings = self.settings
-        provider = self.provider_calls.provider
-        registry = self.registry
-        acquire_lock = extraction_acquire_lock()
 
         def execute(batch: PlannedBatch) -> BatchExecution:
-            inputs = self._batch_inputs(plan, batch)
-            with self.session_factory() as session:
-                calls = ProviderCallService(
-                    session,
-                    settings,
-                    provider,
-                    registry,
-                    acquire_lock=acquire_lock,
-                )
-                result = calls.call(
-                    tenant_id=tenant_id,
-                    purpose="BLUEPRINT_EXTRACTION",
-                    prompt_id="blueprint_extraction",
-                    inputs=tuple(inputs),
-                    prompt_version=prompt_version,
-                    response_schema=blueprint_response_schema(),
-                    max_output_tokens=16384,
-                )
-            return BatchExecution(payload=_payload(result), provider=result)
+            return self.execute_batch(
+                plan,
+                batch,
+                tenant_id=tenant_id,
+                prompt_version=prompt_version,
+            )
 
         return run_batch_plan(
             plan,
@@ -361,6 +396,62 @@ class BlueprintExtractionService:
             concurrency=settings.extraction.max_parallel_batches,
             max_attempts=settings.extraction.batch_max_attempts,
             limiter=extraction_limiter(settings.extraction.max_parallel_extractions),
+        )
+
+    def execute_batch(
+        self,
+        plan: PagePlan,
+        batch: PlannedBatch,
+        *,
+        tenant_id: uuid.UUID,
+        prompt_version: int | None,
+        session: Session | None = None,
+    ) -> BatchExecution:
+        """One request for one batch, on a session the caller may own.
+
+        The durable runner passes a session so the reply can be committed as the
+        batch's stored result before the call returns; the synchronous path lets
+        this method open its own, exactly as before.
+        """
+
+        inputs = self._batch_inputs(plan, batch)
+        settings = self.settings
+        if session is not None:
+            calls = ProviderCallService(
+                session,
+                settings,
+                self.provider_calls.provider,
+                self.registry,
+                acquire_lock=extraction_acquire_lock(),
+            )
+            result = self._call(calls, tenant_id, inputs, prompt_version)
+            return BatchExecution(payload=_payload(result), provider=result)
+        with self.session_factory() as owned:
+            calls = ProviderCallService(
+                owned,
+                settings,
+                self.provider_calls.provider,
+                self.registry,
+                acquire_lock=extraction_acquire_lock(),
+            )
+            result = self._call(calls, tenant_id, inputs, prompt_version)
+        return BatchExecution(payload=_payload(result), provider=result)
+
+    @staticmethod
+    def _call(
+        calls: ProviderCallService,
+        tenant_id: uuid.UUID,
+        inputs: Sequence[LLMInput],
+        prompt_version: int | None,
+    ) -> ProviderCallResult:
+        return calls.call(
+            tenant_id=tenant_id,
+            purpose="BLUEPRINT_EXTRACTION",
+            prompt_id="blueprint_extraction",
+            inputs=tuple(inputs),
+            prompt_version=prompt_version,
+            response_schema=blueprint_response_schema(),
+            max_output_tokens=16384,
         )
 
     @staticmethod

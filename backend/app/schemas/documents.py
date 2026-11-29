@@ -118,6 +118,8 @@ class SchemeCriterionRead(BaseModel):
 
 
 class SchemeCriteriaExtractionRequest(BaseModel):
+    #: Optional client key: a repeated click returns the job already queued.
+    idempotency_key: str | None = Field(default=None, max_length=200)
     blueprint_version_id: UUID
     prompt_version: int | None = Field(default=None, ge=1)
 
@@ -180,6 +182,9 @@ class DocumentMappingRead(BaseModel):
 class BlueprintExtractionRequest(BaseModel):
     scheme_version_id: UUID
     prompt_version: int | None = Field(default=None, ge=1)
+    #: Optional client key: a repeated click on the same work returns the job it
+    #: already created instead of paying for the document twice.
+    idempotency_key: str | None = Field(default=None, max_length=200)
 
 
 class ProviderCallSummary(BaseModel):
