@@ -306,6 +306,8 @@ export type JobDetail = Job & {
   review_decisions: JobReviewDecision[]
   review_reasons: string[]
   model_attempts: JobModelAttempt[]
+  /** The primary model the job was assigned to; a fallback may have answered instead. */
+  primary_model: string | null
 }
 
 export type BlueprintCriterion = {

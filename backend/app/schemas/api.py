@@ -162,6 +162,11 @@ class JobRead(BaseModel):
     #: job state: a completed paper is normally only partially verified because
     #: the expensive checks are sampled.
     verification_status: str | None = None
+    #: The primary model this job was *assigned* to, written once before its
+    #: first paid request.  A fallback may answer instead and is recorded in
+    #: ``model_attempts``; a fallback never rewrites the assignment, so the two
+    #: facts stay separable.
+    primary_model: str | None = None
 
 
 class JobSubmissionRead(BaseModel):

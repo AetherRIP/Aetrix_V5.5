@@ -283,7 +283,11 @@ export function JobDetailRecord({ job }: { job: JobDetail }) {
         </section>
       </div>
 
-      <ModelAttempts attempts={job.model_attempts} state={job.state} />
+      <ModelAttempts
+        attempts={job.model_attempts}
+        state={job.state}
+        assigned={job.primary_model ?? null}
+      />
 
       <section className="rd-job__block" aria-labelledby="jd-documents">
         <h3 className="rd-job__group-title" id="jd-documents">
@@ -439,7 +443,15 @@ function routingReason(attempt: JobModelAttempt): string {
  * used. A fallback is therefore visible as its own row rather than inferred
  * from the final state.
  */
-function ModelAttempts({ attempts, state }: { attempts: JobModelAttempt[]; state: string }) {
+function ModelAttempts({
+  attempts,
+  state,
+  assigned,
+}: {
+  attempts: JobModelAttempt[]
+  state: string
+  assigned: string | null
+}) {
   if (attempts.length === 0) {
     return (
       <section className="rd-job__block" aria-labelledby="jd-attempts">
@@ -448,6 +460,7 @@ function ModelAttempts({ attempts, state }: { attempts: JobModelAttempt[]; state
         </h3>
         <p className="app-hint">
           No marking request has been recorded for this job, so no model has answered it yet.
+          {assigned ? ` Assigned model: ${assigned}.` : ''}
         </p>
       </section>
     )
@@ -462,6 +475,15 @@ function ModelAttempts({ attempts, state }: { attempts: JobModelAttempt[]; state
         Correction model attempts{' '}
         <span className="rd-job__group-note mono">{attempts.length}</span>
       </h3>
+      <p className="app-hint">
+        Assigned model: <span className="mono">{assigned ?? 'not recorded'}</span>
+        {' · '}
+        Responding model:{' '}
+        <span className="mono">{answering ? answering.model : 'none — no model returned a usable response'}</span>
+        {answering && assigned && answering.model !== assigned
+          ? ' (a fallback answered, not the assignment)'
+          : ''}
+      </p>
       <div className="table-scroll">
         <table className="data-table">
           <caption className="visually-hidden">Marking model attempts for this job</caption>
