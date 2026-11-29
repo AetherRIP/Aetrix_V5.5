@@ -14,10 +14,12 @@ def test_pinned_assets_load_with_versions() -> None:
     registry = PromptRegistry(get_settings().provider.prompt_root)
     first = registry.load("blueprint_extraction")
     second = registry.load("page_question_mapping")
-    # The latest version is what an extraction uses: v2 adds the batch and
-    # page-numbering rules a long scheme needs, and v1 is still loadable.
-    assert first.version == 2
-    assert first.identity == "blueprint_extraction@v2"
+    # The latest version is what an extraction uses: v3 adds the batch and
+    # page-numbering rules a long scheme needs, and v1 is still loadable.  It
+    # is v3, not v2, because a production database already recorded a different
+    # blueprint v2; a version number is never reused for changed content.
+    assert first.version == 3
+    assert first.identity == "blueprint_extraction@v3"
     assert registry.load("blueprint_extraction", 1).version == 1
     assert first.content_hash == hashlib.sha256(first.content.encode()).hexdigest()
     assert second.prompt_id == "page_question_mapping"

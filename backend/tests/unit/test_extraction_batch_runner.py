@@ -56,8 +56,8 @@ def _plan(batch_sizes: list[int]) -> PagePlan:
 def _provider_result(pool_id: str = "pool-a") -> ProviderCallResult:
     prompt = PromptAsset(
         prompt_id="blueprint_extraction",
-        version=2,
-        path="blueprint_extraction/v2.md",
+        version=3,
+        path="blueprint_extraction/v3.md",
         model_role="primary",
         content_hash="h",
         content="c",

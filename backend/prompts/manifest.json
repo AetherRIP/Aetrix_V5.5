@@ -10,8 +10,8 @@
     },
     {
       "id": "blueprint_extraction",
-      "version": 2,
-      "path": "blueprint_extraction/v2.md",
+      "version": 3,
+      "path": "blueprint_extraction/v3.md",
       "model_role": "primary",
       "description": "Extract a canonical draft blueprint from a mark scheme, keeping original page numbers when the scheme is read in batches.",
       "content_hash": "d0998d47072e380b9b89c054ec5a928b89ef4bddf774a5bb4ec2c7b3072e6d71"
