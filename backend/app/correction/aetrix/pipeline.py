@@ -83,6 +83,8 @@ from ...providers.base import LLMInput, LLMProvider
 from ...providers.factory import build_provider
 from ...providers.json import parse_json_text
 from ...schemas.blueprint import BlueprintQuestion, BlueprintStructure
+from ...services import operation_budget
+from ...services.operation_budget import BudgetExhausted
 from ...services.provider_calls import ProviderCallService
 from ...storage import build_storage
 from ...storage.base import Storage, StorageError
@@ -879,6 +881,13 @@ class _MarkingRun:
     #: The rendered bytes of each page, so a page set shared by several readings
     #: is read from storage once rather than once per question.
     page_bytes: dict[str, bytes] = field(default_factory=dict)
+    #: Durable request allowances.  Marking and verification are separate
+    #: operations, so a checker can never consume a marking model's only slot and
+    #: a restart continues the allowance instead of opening a fresh one.
+    marking_budget_id: uuid.UUID | None = None
+    verification_budget_id: uuid.UUID | None = None
+    #: The planned verification tasks, before any request was bought.
+    verification_manifest_detail: dict[str, Any] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
     def assert_marking_prompt_stable(self, rows: list[QuestionResult]) -> None:
@@ -1628,6 +1637,13 @@ class _MarkingRun:
                 model=(
                     self._marking_model() if purpose == "marking" else None
                 ),
+                # Reserving against the durable operation means one ceiling
+                # covers the whole job, not one worker call.
+                budget_id=(
+                    self.marking_budget_id
+                    if purpose == "marking"
+                    else self.verification_budget_id
+                ),
             )
         except AppError as error:
             if error.code in _RETRYABLE:
@@ -1645,6 +1661,17 @@ class _MarkingRun:
             if identity not in self.prompt_versions:
                 self.prompt_versions.append(identity)
         return call
+
+    @staticmethod
+    def _budget_description(
+        session: Session, budget_id: uuid.UUID | None
+    ) -> dict[str, Any] | None:
+        """The durable allowance this stage reserved against, as readers see it."""
+
+        if budget_id is None:
+            return None
+        row = session.get(operation_budget.CorrectionOperation, budget_id)
+        return operation_budget.describe(row) if row is not None else None
 
     # -- one question ----------------------------------------------------
     def _marking_model(self) -> str:
@@ -1837,6 +1864,10 @@ class _MarkingRun:
             page_cap=self.page_cap,
             leaf_by_question=self.leaf_by_question,
             page_index=self.page_index,
+            # A parallel worker spends against the same durable allowance, so it
+            # must reserve the same rows rather than get a private count.
+            marking_budget_id=self.marking_budget_id,
+            verification_budget_id=self.verification_budget_id,
         )
 
     # -- one paper -------------------------------------------------------
@@ -2871,6 +2902,30 @@ class AetrixPipeline(CorrectionPipeline):
         )
         working.assert_marking_mode_stable(results.list_for_job(tenant_id, current.id))
 
+        # -- durable request allowances --------------------------------------
+        # Opened once per job and reused by every later execution, so a reclaimed
+        # lease or a duplicate delivery continues the same ceiling.  A fresh
+        # allowance is only opened by an explicit, authorised retry.
+        working.marking_budget_id = operation_budget.open_or_resume(
+            session,
+            current,
+            kind=operation_budget.KIND_MARKING,
+            max_requests=operation_budget.marking_allowance(settings),
+            attempt_number=current.attempts,
+        ).id
+        working.verification_manifest_detail = operation_budget.verification_manifest(
+            settings,
+            question_count=len(leaves),
+            double_check_budget=policy.double_check_budget,
+        )
+        working.verification_budget_id = operation_budget.open_or_resume(
+            session,
+            current,
+            kind=operation_budget.KIND_VERIFICATION,
+            max_requests=working.verification_manifest_detail["maximum_requests"],
+            attempt_number=current.attempts,
+        ).id
+
         # Coverage is re-evaluated on every execution.  A gap discovered since
         # the rows were written must reach those rows; a gap that has since
         # closed must stop flagging them, or a stale review would follow the
@@ -3115,14 +3170,42 @@ class AetrixPipeline(CorrectionPipeline):
                 JobState.CANCELLED, {"reason": "cancelled during page mapping"}
             )
         rows = results.list_for_job(tenant_id, current.id)
-        transcription_detail = self._transcribe(working, rows)
+        verification_budget_stop: dict[str, Any] | None = None
+        try:
+            transcription_detail = self._transcribe(working, rows)
+        except BudgetExhausted as spent:
+            # The allowance is spent, not the paper.  Stored readings and their
+            # verdicts stay; the checks that could not be bought stay unfinished
+            # and the aggregation below cannot present them as passed.
+            verification_budget_stop = spent.describe()
+            runs.record_run(
+                session,
+                job=current,
+                stage=runs.STAGE_TRANSCRIPTION,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "VERIFICATION_BUDGET_EXHAUSTED", **verification_budget_stop},
+            )
+            session.commit()
+            transcription_detail = None
         if transcription_detail is not None:
             rows = results.list_for_job(tenant_id, current.id)
         # The page-anchored stage runs after the blind reading it complements:
         # the reading establishes what is on the page, and this stage decides
         # whether that writing earns the awarded mark point.  It is a separate
         # request, a separate prompt and a separate record.
-        adjudication_detail = self._adjudicate(working, rows)
+        try:
+            adjudication_detail = self._adjudicate(working, rows)
+        except BudgetExhausted as spent:
+            verification_budget_stop = verification_budget_stop or spent.describe()
+            runs.record_run(
+                session,
+                job=current,
+                stage=runs.STAGE_ADJUDICATION,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "VERIFICATION_BUDGET_EXHAUSTED", **spent.describe()},
+            )
+            session.commit()
+            adjudication_detail = None
         if adjudication_detail is not None:
             rows = results.list_for_job(tenant_id, current.id)
         # Cancellation must be observed between verification stages too: a
@@ -3133,7 +3216,26 @@ class AetrixPipeline(CorrectionPipeline):
             return PipelineOutcome(
                 JobState.CANCELLED, {"reason": "cancelled during verification"}
             )
-        double_check = self._double_check(working, rows)
+        try:
+            double_check = self._double_check(working, rows)
+        except BudgetExhausted as spent:
+            verification_budget_stop = verification_budget_stop or spent.describe()
+            runs.record_run(
+                session,
+                job=current,
+                stage=runs.STAGE_DOUBLE_CHECK,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "VERIFICATION_BUDGET_EXHAUSTED", **spent.describe()},
+            )
+            session.commit()
+            double_check = {
+                "enabled": True,
+                "checked": 0,
+                "already_checked": 0,
+                "disagreements": 0,
+                "unverifiable": 0,
+                "budget_exhausted": True,
+            }
         if self._cancelled(session, current.id):
             self._discard(session, current.id, created)
             return PipelineOutcome(
@@ -3270,6 +3372,16 @@ class AetrixPipeline(CorrectionPipeline):
             "criterion_adjudication": adjudication_detail,
             "criterion_gate": criterion_gate,
             "double_check": double_check,
+            "verification_budget": {
+                **working.verification_manifest_detail,
+                "stopped": verification_budget_stop,
+                "operation": self._budget_description(
+                    session, working.verification_budget_id
+                ),
+            },
+            "marking_budget": self._budget_description(
+                session, working.marking_budget_id
+            ),
             "evidence_gate": evidence_gate,
             "marking_mode": working.marking_mode,
             "parallel": parallel_detail,

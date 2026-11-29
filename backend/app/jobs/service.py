@@ -54,7 +54,7 @@ from ..schemas.api import (
     RecoveryRequest,
 )
 from ..schemas.blueprint import BlueprintStructure
-from ..services import model_scheduler
+from ..services import model_scheduler, operation_budget
 from ..services.classroom_job_access import require_job_access, visible_jobs
 from .states import JobState
 
@@ -277,6 +277,20 @@ class JobService:
         )
         usage = self.jobs.latest_provider_usage(principal.tenant_id, job.id)
         attempts = self.jobs.model_attempts(principal.tenant_id, job.id)
+        # Marking and verification are counted separately here, from the ledger,
+        # so a job's real spend is readable without the server log.  Task rows
+        # are never presented as requests.
+        spending = self.jobs.job_request_summary(principal.tenant_id, job.id)
+        operations = [
+            operation_budget.describe(
+                operation,
+                job_finished=job.state
+                in {"COMPLETED", "REVIEW_REQUIRED", "FAILED", "CANCELLED"},
+            )
+            for operation in operation_budget.operations_for_job(
+                self.session, job
+            )
+        ]
         decisions = self.jobs.review_decisions(principal.tenant_id, job.id)
         base = JobRead.model_validate(job)
         return JobDetailRead(
@@ -290,6 +304,8 @@ class JobService:
                 JobReviewDecisionRead.model_validate(decision) for decision in decisions
             ],
             review_reasons=self._review_reasons(events),
+            spending=spending,
+            operations=operations,
             model_attempts=[
                 JobModelAttemptRead(
                     model=row.model,
@@ -411,6 +427,12 @@ class JobService:
                 "This job exhausted its attempt budget; create a new correction job.",
             )
 
+        # A user-authorised retry is the one place a new *bounded* operation may
+        # begin.  The previous allowances are closed (their history stays
+        # readable) and the pipeline opens the next one; an automatic worker
+        # retry never closes anything, so it can never reset a budget.
+        closed = operation_budget.close_operations(self.session, job)
+
         previous_attempts = job.attempts
         previous_error = job.error_code
         job.attempts = 0
@@ -443,6 +465,10 @@ class JobService:
                 "previous_state": state.value,
                 "previous_attempts": previous_attempts,
                 "previous_error_code": previous_error,
+                "closed_operations": [
+                    {"kind": item.kind, "operation_number": item.operation_number}
+                    for item in closed
+                ],
             },
         )
         self.session.commit()

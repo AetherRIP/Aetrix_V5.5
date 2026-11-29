@@ -880,6 +880,12 @@ class GoogleCloudSettings(BaseModel):
 
 class MarkingSettings(BaseModel):
     review_mode: ReviewMode = ReviewMode.BALANCED
+    #: Additional transient retries one *verification* operation may spend on top
+    #: of its manifest-derived allowance.  Five is deliberately small: the
+    #: manifest already pays for every planned check, so this only absorbs a
+    #: handful of provider 5xx responses.  It is separate from the marking
+    #: ceiling and is never counted against it.
+    verification_retry_allowance: int = Field(default=5, ge=0, le=20)
     blueprint_approval_required: bool = True
     #: How one paper is marked.  ``WHOLE_PAPER`` is the product: one request for
     #: the complete script against the complete scheme, so the model reads the

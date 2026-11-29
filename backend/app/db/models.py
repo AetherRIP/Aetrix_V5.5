@@ -618,6 +618,76 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
     criterion_adjudication_status: Mapped[str | None] = mapped_column(String(20))
 
 
+class CorrectionOperation(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
+    """One durable, bounded allowance of real provider requests.
+
+    A worker operation is not the unit that must be bounded: a job is reclaimed,
+    resumed and delivered twice, and an in-process counter starts again every
+    time.  This row is the unit.  ``MAX_REQUESTS_PER_OPERATION`` marking requests
+    and the planned verification allowance are written once, and every request
+    is reserved against the row *before* it is sent, so a restart continues the
+    same allowance instead of granting a fresh one.
+
+    ``MARKING`` and ``VERIFICATION`` are separate rows on purpose.  A six-request
+    marking route and a verification manifest of dozens of readings are
+    different allowances, and counting one against the other would either stop a
+    paper's marking early or hide how much verification actually cost.
+
+    A user-authorised retry creates the next ``operation_number`` with a link to
+    the previous row; nothing ever rewrites an allowance's history.
+    """
+
+    __tablename__ = "correction_operations"
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id", "kind", "operation_number", name="uq_correction_operation"
+        ),
+        CheckConstraint("kind IN ('MARKING','VERIFICATION')", name="kind"),
+        CheckConstraint(
+            "status IN ('OPEN','CLOSED','EXHAUSTED')", name="status"
+        ),
+        CheckConstraint("max_requests >= 1", name="max_requests_positive"),
+        CheckConstraint("reserved_requests >= 0", name="reserved_non_negative"),
+        Index("ix_correction_operations_job", "job_id", "kind"),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("correction_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    operation_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    #: The job attempt that opened the operation.  Recorded, never used to hand
+    #: out a second allowance: an automatic retry continues this row.
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    max_requests: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: Reserved == requests this operation has authorised, including any still in
+    #: flight.  It can never exceed ``max_requests``; the check is the update's
+    #: own WHERE clause, so two workers cannot both spend the last request.
+    reserved_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    transient_retries_used: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    #: Models actually sent a request, and the masked pools that issued them.
+    models_attempted: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    pools: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="OPEN")
+    previous_operation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("correction_operations.id", ondelete="SET NULL")
+    )
+    opened_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def remaining_requests(self) -> int:
+        return max(0, int(self.max_requests) - int(self.reserved_requests))
+
+
 class JobEvent(UUIDPrimaryKey, TenantScoped, Base):
     __tablename__ = "job_events"
     __table_args__ = (UniqueConstraint("job_id", "event_seq", name="uq_job_event_seq"),)

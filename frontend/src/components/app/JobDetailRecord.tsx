@@ -1,5 +1,10 @@
 import type { CSSProperties, ReactNode } from 'react'
-import type { JobDetail, JobModelAttempt } from '../../lib/api/types'
+import type {
+  JobDetail,
+  JobModelAttempt,
+  JobOperationBudget,
+  JobSpending,
+} from '../../lib/api/types'
 import {
   elapsed,
   engineProvenance,
@@ -289,6 +294,13 @@ export function JobDetailRecord({ job }: { job: JobDetail }) {
         assigned={job.primary_model ?? null}
       />
 
+      <RequestSpending
+        spending={job.spending}
+        operations={job.operations ?? []}
+        verificationStatus={job.verification_status ?? null}
+        state={job.state}
+      />
+
       <section className="rd-job__block" aria-labelledby="jd-documents">
         <h3 className="rd-job__group-title" id="jd-documents">
           Documents <span className="rd-job__group-note mono">{job.documents.length}</span>
@@ -530,6 +542,149 @@ function ModelAttempts({
         {state === 'COMPLETED'
           ? 'A usable reply is not an approval: the result still passes through the engine\u2019s evidence and mathematical checks and, where a question needs it, a person.'
           : 'This run has not completed, so nothing from it is approved.'}
+      </p>
+    </section>
+  )
+}
+
+/**
+ * What this job actually spent, and how much allowance is left.
+ *
+ * Task rows and requests are different numbers: a verification task that reused
+ * a stored reading bought nothing, so it is not counted here. Marking and
+ * verification are reported separately because they are separate allowances.
+ */
+function RequestSpending({
+  spending,
+  operations,
+  verificationStatus,
+  state,
+}: {
+  spending?: JobSpending
+  operations: JobOperationBudget[]
+  verificationStatus: string | null
+  state: string
+}) {
+  if (!spending && operations.length === 0) {
+    return null
+  }
+  const exhausted = operations.some((operation) => operation.status === 'EXHAUSTED')
+  return (
+    <section className="rd-job__block" aria-labelledby="jd-spending">
+      <h3 className="rd-job__group-title" id="jd-spending">
+        Request spending and verification budget
+      </h3>
+      {spending ? (
+        <dl className="rd-job__facts rd-job__facts--row">
+          <Fact label="Marking requests">
+            <span className="mono">{spending.marking_requests}</span>
+          </Fact>
+          <Fact label="Verification requests">
+            <span className="mono">{spending.verification_requests}</span>
+          </Fact>
+          <Fact label="Total requests">
+            <span className="mono">{spending.totals.requests}</span>
+          </Fact>
+          <Fact label="Failed">
+            <span className="mono">{spending.totals.failures}</span>
+          </Fact>
+          <Fact label="Tokens">
+            <span className="mono">
+              {spending.totals.input_tokens} in · {spending.totals.output_tokens} out
+            </span>
+          </Fact>
+        </dl>
+      ) : null}
+
+      {operations.length > 0 ? (
+        <div className="table-scroll">
+          <table className="data-table">
+            <caption className="visually-hidden">
+              Durable request allowances for this job
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Allowance</th>
+                <th scope="col">Operation</th>
+                <th scope="col">Status</th>
+                <th scope="col">Reserved</th>
+                <th scope="col">Remaining</th>
+                <th scope="col">Retries</th>
+                <th scope="col">Models</th>
+                <th scope="col">Key pools</th>
+              </tr>
+            </thead>
+            <tbody>
+              {operations.map((operation) => (
+                <tr key={operation.id}>
+                  <td className="data-table__strong mono">{operation.kind}</td>
+                  <td className="mono">#{operation.operation_number}</td>
+                  <td data-tone={operation.status === 'EXHAUSTED' ? 'attention' : undefined}>
+                    {operation.status}
+                  </td>
+                  <td className="mono">
+                    {operation.reserved_requests} / {operation.max_requests}
+                  </td>
+                  <td className="mono">{operation.remaining_requests}</td>
+                  <td className="mono">{operation.transient_retries_used}</td>
+                  <td className="mono">
+                    {operation.models_attempted.length > 0
+                      ? operation.models_attempted.join(', ')
+                      : '—'}
+                  </td>
+                  <td className="mono">
+                    {operation.pools.length > 0 ? operation.pools.join(', ') : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      {spending && spending.by_purpose.length > 0 ? (
+        <div className="table-scroll">
+          <table className="data-table">
+            <caption className="visually-hidden">Provider requests by purpose</caption>
+            <thead>
+              <tr>
+                <th scope="col">Purpose</th>
+                <th scope="col">Requests</th>
+                <th scope="col">Failed</th>
+                <th scope="col">Tokens</th>
+                <th scope="col">Last request</th>
+              </tr>
+            </thead>
+            <tbody>
+              {spending.by_purpose.map((bucket) => (
+                <tr key={bucket.purpose}>
+                  <td className="data-table__strong mono">{bucket.purpose}</td>
+                  <td className="mono">{bucket.requests}</td>
+                  <td className="mono">{bucket.failures}</td>
+                  <td className="mono">
+                    {bucket.input_tokens} in · {bucket.output_tokens} out
+                  </td>
+                  <td className="mono">
+                    {bucket.last_request_at ? formatTime(bucket.last_request_at) : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      {exhausted ? (
+        <p className="app-hint">
+          A request allowance for this job is spent, so no further provider request was sent for
+          it. Completed checks are kept; the checks that could not be bought stay unfinished and
+          are never reported as passed.
+        </p>
+      ) : null}
+      <p className="gem-footnote">
+        {verificationStatus && verificationStatus !== 'FULLY_VERIFIED'
+          ? `Verification status: ${verificationStatus}. A stored marking response is not an approval${state === 'REVIEW_REQUIRED' ? ' — this paper is waiting for a person.' : '.'}`
+          : 'Counts are real outbound requests from the append-only ledger; a reused check is not a request.'}
       </p>
     </section>
   )

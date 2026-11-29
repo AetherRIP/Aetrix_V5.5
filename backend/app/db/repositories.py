@@ -797,6 +797,149 @@ class JobRepository:
             ).all()
         )
 
+    def job_request_summary(
+        self, tenant_id: uuid.UUID, job_id: uuid.UUID
+    ) -> dict[str, Any]:
+        """Outbound provider requests this job actually made, by purpose/model.
+
+        The ledger is the only truthful source: a verification task that reused a
+        stored reading bought nothing and must not appear as a request.  Marking
+        and verification are totalled separately so a finished paper can be
+        audited without reading the server log.
+        """
+
+        marking_purposes = ("marking",)
+        verification_purposes = (
+            "transcription",
+            "double_check",
+            "criterion_adjudication",
+            "review",
+        )
+        rows = self.session.execute(
+            select(
+                ProviderUsage.purpose,
+                ProviderUsage.model,
+                func.count(ProviderUsage.id),
+                func.count(ProviderUsage.id).filter(ProviderUsage.success.is_(True)),
+                func.count(ProviderUsage.id).filter(ProviderUsage.success.is_(False)),
+                func.coalesce(func.sum(ProviderUsage.input_tokens), 0),
+                func.coalesce(func.sum(ProviderUsage.output_tokens), 0),
+                func.coalesce(func.sum(ProviderUsage.latency_ms), 0),
+                func.max(ProviderUsage.created_at),
+            )
+            .where(
+                ProviderUsage.tenant_id == tenant_id,
+                ProviderUsage.job_id == job_id,
+            )
+            .group_by(ProviderUsage.purpose, ProviderUsage.model)
+            .order_by(ProviderUsage.purpose.asc(), ProviderUsage.model.asc())
+        ).all()
+        by_purpose: dict[str, dict[str, Any]] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+        totals = {
+            "requests": 0,
+            "successes": 0,
+            "failures": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "latency_ms": 0,
+        }
+
+        def _add(bucket: dict[str, Any], requests: int, successes: int, failures: int,
+                 tokens_in: int, tokens_out: int, latency: int, last: Any) -> None:
+            bucket["requests"] += requests
+            bucket["successes"] += successes
+            bucket["failures"] += failures
+            bucket["input_tokens"] += int(tokens_in or 0)
+            bucket["output_tokens"] += int(tokens_out or 0)
+            bucket["latency_ms"] += int(latency or 0)
+            if last is not None and (
+                bucket.get("last_request_at") is None
+                or last > bucket["last_request_at"]
+            ):
+                bucket["last_request_at"] = last
+
+        for purpose, model, requests, successes, failures, tok_in, tok_out, latency, last in rows:
+            purpose_key = str(purpose or "unknown")
+            purpose_bucket = by_purpose.setdefault(
+                purpose_key,
+                {
+                    "purpose": purpose_key,
+                    "requests": 0,
+                    "successes": 0,
+                    "failures": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "latency_ms": 0,
+                    "last_request_at": None,
+                    "models": [],
+                },
+            )
+            _add(purpose_bucket, requests, successes, failures, tok_in, tok_out, latency, last)
+            model_key = str(model or "unknown")
+            if model_key not in purpose_bucket["models"]:
+                purpose_bucket["models"].append(model_key)
+            model_bucket = by_model.setdefault(
+                model_key,
+                {
+                    "model": model_key,
+                    "requests": 0,
+                    "successes": 0,
+                    "failures": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "latency_ms": 0,
+                    "last_request_at": None,
+                },
+            )
+            _add(model_bucket, requests, successes, failures, tok_in, tok_out, latency, last)
+            totals["requests"] += int(requests or 0)
+            totals["successes"] += int(successes or 0)
+            totals["failures"] += int(failures or 0)
+            totals["input_tokens"] += int(tok_in or 0)
+            totals["output_tokens"] += int(tok_out or 0)
+            totals["latency_ms"] += int(latency or 0)
+
+        pools = [
+            {
+                # Masked: enough to reconcile against the fleet, never the key.
+                "credential_ref": str(credential_id)[:8] if credential_id else None,
+                "requests": int(requests or 0),
+                "failures": int(failures or 0),
+            }
+            for credential_id, requests, failures in self.session.execute(
+                select(
+                    ProviderUsage.credential_id,
+                    func.count(ProviderUsage.id),
+                    func.count(ProviderUsage.id).filter(ProviderUsage.success.is_(False)),
+                )
+                .where(
+                    ProviderUsage.tenant_id == tenant_id,
+                    ProviderUsage.job_id == job_id,
+                )
+                .group_by(ProviderUsage.credential_id)
+            ).all()
+        ]
+        marking = sum(
+            bucket["requests"]
+            for purpose, bucket in by_purpose.items()
+            if purpose in marking_purposes
+        )
+        verification = sum(
+            bucket["requests"]
+            for purpose, bucket in by_purpose.items()
+            if purpose in verification_purposes
+        )
+        return {
+            "totals": totals,
+            "marking_requests": marking,
+            "verification_requests": verification,
+            "other_requests": totals["requests"] - marking - verification,
+            "by_purpose": sorted(by_purpose.values(), key=lambda item: item["purpose"]),
+            "by_model": sorted(by_model.values(), key=lambda item: item["model"]),
+            "pools": pools,
+        }
+
     def review_decisions(
         self, tenant_id: uuid.UUID, job_id: uuid.UUID, *, limit: int = 50
     ) -> list[ReviewDecision]:

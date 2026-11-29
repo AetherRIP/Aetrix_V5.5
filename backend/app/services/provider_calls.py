@@ -86,6 +86,7 @@ from ..providers.routing import (
     decide,
     quota_is_project_scoped,
 )
+from . import operation_budget
 from .credential_pools import POOL_NOTE, quarantine_for
 from .quota import day_start
 
@@ -836,6 +837,7 @@ class ProviderCallService:
         response_schema: dict[str, Any] | None = None,
         max_output_tokens: int = 16384,
         model: str | None = None,
+        budget_id: uuid.UUID | None = None,
     ) -> ProviderCallResult:
         asset = self.registry.load(prompt_id, prompt_version)
         prompt_row = self.prompt_versions.get_or_create(
@@ -896,12 +898,32 @@ class ProviderCallService:
                     },
                 )
         # The one number a chain cannot multiply: real requests per operation.
-        budget = max(1, int(self.settings.provider.max_requests_per_operation))
+        # When this call belongs to a durable operation, that row's allowance is
+        # the ceiling and its reservation count is where the count continues.
+        # A worker restart therefore resumes the same budget instead of starting
+        # a fresh one, which is the defect an in-process counter had.
+        budget_row = (
+            self.session.get(operation_budget.CorrectionOperation, budget_id)
+            if budget_id is not None
+            else None
+        )
+        budget = (
+            max(1, int(budget_row.max_requests))
+            if budget_row is not None
+            else max(1, int(self.settings.provider.max_requests_per_operation))
+        )
         #: One transient retry for the whole operation, not one per model: the
         #: models behind a flapping one are the reason the route exists.
         retry_allowance = max(0, int(self.settings.provider.transient_retries))
-        transient_retries_used = 0
-        requests_sent = 0
+        transient_retries_used = (
+            int(budget_row.transient_retries_used) if budget_row is not None else 0
+        )
+        requests_sent = (
+            int(budget_row.reserved_requests) if budget_row is not None else 0
+        )
+        #: Set when the durable allowance refused a request.  The stage that owns
+        #: the operation turns this into an honest unfinished task, never a pass.
+        budget_spent = False
         attempted: list[str] = []
         blocked: list[str] = []
         #: Models never reached because the operation's ceiling was spent.  Kept
@@ -936,6 +958,15 @@ class ProviderCallService:
                     # The operation budget is spent.  Another attempt would be a
                     # request this operation was never allowed to make.
                     break
+                if budget_row is not None and not operation_budget.try_reserve(
+                    self.session, budget_row, model=model
+                ):
+                    # Atomic across processes: another worker took the last
+                    # request.  Nothing is sent and the models from here on are
+                    # unreached, not attempted.
+                    budget_spent = True
+                    unreached.extend(item.model for item in chain[position:])
+                    break
                 queue_started = time.perf_counter()
                 queue_wait_ms: int | None = None
                 try:
@@ -958,6 +989,12 @@ class ProviderCallService:
                     # No key is available or within quota for this model.  No
                     # request was sent, so there is no attempt to ledger; this is
                     # a routing event, and the next model may have capacity.
+                    if budget_row is not None:
+                        # The reservation was taken before the lease and
+                        # ``requests_sent`` is only incremented once a request is
+                        # actually built; no request left the process, so the
+                        # reservation is handed back and nothing else changes.
+                        operation_budget.release(self.session, budget_row)
                     uncredentialed.append(model)
                     last_failure = "no_credential"
                     break
@@ -1013,6 +1050,10 @@ class ProviderCallService:
                         routing_decision=RoutingAction.STOP.value,
                     )
                     self._commit()
+                    if budget_row is not None:
+                        operation_budget.settle(
+                            self.session, budget_row.id, success=False
+                        )
                     raise AppError(
                         ErrorCode.PROVIDER_UNAVAILABLE,
                         str(error),
@@ -1132,6 +1173,17 @@ class ProviderCallService:
                         queue_wait_ms=queue_wait_ms,
                     )
                     self._commit()
+                    if budget_row is not None:
+                        # The retry is recorded on the operation itself, so a
+                        # resumed worker cannot spend a second one.
+                        operation_budget.settle(
+                            self.session,
+                            budget_row.id,
+                            success=False,
+                            transient_retry=(
+                                action is RoutingAction.RETRY_SAME_MODEL
+                            ),
+                        )
 
                     if action is RoutingAction.RETRY_SAME_MODEL:
                         if requests_sent >= budget:
@@ -1230,6 +1282,10 @@ class ProviderCallService:
                         routing_decision=RoutingAction.STOP.value,
                     )
                     self._commit()
+                    if budget_row is not None:
+                        operation_budget.settle(
+                            self.session, budget_row.id, success=False
+                        )
                     raise
                 else:
                     usage_id, cost = self._record(
@@ -1255,6 +1311,10 @@ class ProviderCallService:
                         queue_wait_ms=queue_wait_ms,
                     )
                     self.pool.success(lease)
+                    if budget_row is not None:
+                        operation_budget.settle(
+                            self.session, budget_row.id, success=True
+                        )
                     # One answered request is proof the model is reachable again.
                     self.breaker.record_success(self.provider.name, model)
                     return ProviderCallResult(
@@ -1321,6 +1381,13 @@ class ProviderCallService:
                     "production_marking_model": PRODUCTION_MARKING_MODEL,
                 },
             )
+        if budget_spent and budget_row is not None and (
+            purpose in operation_budget.VERIFICATION_PURPOSES
+        ):
+            # A verification allowance is spent.  This is not a provider outage
+            # and not a reason to park the paper: the stage stops buying checks
+            # and leaves the rest explicitly unfinished.
+            raise operation_budget.BudgetExhausted(budget_row) from None
         raise self._exhausted(
             chain=chain,
             attempted=[*uncredentialed, *(m for m in attempted if m not in uncredentialed)],

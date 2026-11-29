@@ -265,6 +265,13 @@ class JobDetailRead(JobRead):
     review_reasons: list[str] = Field(default_factory=list)
     #: Every marking attempt recorded for this job, including fallbacks.
     model_attempts: list[JobModelAttemptRead] = Field(default_factory=list)
+    #: Outbound provider requests this job actually made, grouped by purpose and
+    #: model.  Counts come from the append-only ledger; a verification task that
+    #: reused a stored reading is not a request and never appears here.
+    spending: dict[str, Any] = Field(default_factory=dict)
+    #: The durable request allowances: one for marking and one for verification,
+    #: with what was reserved, what remains, and the models and pools involved.
+    operations: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ProviderHealthRead(BaseModel):

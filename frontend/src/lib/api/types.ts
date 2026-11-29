@@ -214,6 +214,10 @@ export type Job = {
   result_source: string | null
   recovery_of_job_id: string | null
   requested_engine_name: string | null
+  /** How thoroughly the stored decisions were verified; separate from state. */
+  verification_status?: string | null
+  /** The model the job was assigned to; a fallback may have answered instead. */
+  primary_model?: string | null
 }
 
 export type JobEvent = {
@@ -297,6 +301,57 @@ export type JobModelAttempt = {
   created_at: string
 }
 
+/** One durable request allowance: marking and verification are separate. */
+export type JobOperationBudget = {
+  id: string
+  kind: 'MARKING' | 'VERIFICATION'
+  operation_number: number
+  attempt_number: number
+  status: 'OPEN' | 'CLOSED' | 'EXHAUSTED'
+  max_requests: number
+  reserved_requests: number
+  completed_requests: number
+  failed_requests: number
+  transient_retries_used: number
+  remaining_requests: number
+  models_attempted: string[]
+  pools: string[]
+  previous_operation_id: string | null
+  opened_at: string
+  closed_at: string | null
+}
+
+/** Provider requests this job actually made, from the append-only ledger. */
+export type JobSpendingBucket = {
+  purpose?: string
+  model?: string
+  requests: number
+  successes: number
+  failures: number
+  input_tokens: number
+  output_tokens: number
+  latency_ms: number
+  last_request_at: string | null
+  models?: string[]
+}
+
+export type JobSpending = {
+  totals: {
+    requests: number
+    successes: number
+    failures: number
+    input_tokens: number
+    output_tokens: number
+    latency_ms: number
+  }
+  marking_requests: number
+  verification_requests: number
+  other_requests: number
+  by_purpose: JobSpendingBucket[]
+  by_model: JobSpendingBucket[]
+  pools: { credential_ref: string | null; requests: number; failures: number }[]
+}
+
 export type JobDetail = Job & {
   events: JobEvent[]
   submission: JobSubmissionContext | null
@@ -306,6 +361,10 @@ export type JobDetail = Job & {
   review_decisions: JobReviewDecision[]
   review_reasons: string[]
   model_attempts: JobModelAttempt[]
+  /** Marking and verification request totals, counted from the ledger. */
+  spending?: JobSpending
+  /** The durable per-operation request allowances for this job. */
+  operations?: JobOperationBudget[]
   /** The primary model the job was assigned to; a fallback may have answered instead. */
   primary_model: string | null
 }

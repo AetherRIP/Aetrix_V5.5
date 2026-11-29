@@ -185,6 +185,7 @@ function detailFor(job: MockJob) {
     // The engine records which model each attempt used and which pool paid for
     // it.  The queue's detail must show those rows, not a summary invented here.
     primary_model: isReview ? 'gemini-4-hydrogen' : null,
+    verification_status: isReview ? 'VERIFICATION_FAILED' : null,
     model_attempts: isReview
       ? [
           {
@@ -218,6 +219,90 @@ function detailFor(job: MockJob) {
             input_tokens: 1200,
             output_tokens: 220,
             created_at: UPDATED,
+          },
+        ]
+      : [],
+    // The engine counts real outbound requests from its ledger and keeps one
+    // durable allowance per kind.  The detail must show both, and must not
+    // present a verification task that reused a reading as a request.
+    spending: isReview
+      ? {
+          totals: {
+            requests: 45,
+            successes: 37,
+            failures: 8,
+            input_tokens: 428204,
+            output_tokens: 90939,
+            latency_ms: 918000,
+          },
+          marking_requests: 4,
+          verification_requests: 41,
+          other_requests: 0,
+          by_purpose: [
+            {
+              purpose: 'marking',
+              requests: 4,
+              successes: 1,
+              failures: 3,
+              input_tokens: 12000,
+              output_tokens: 900,
+              latency_ms: 140000,
+              last_request_at: UPDATED,
+              models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+            },
+            {
+              purpose: 'transcription',
+              requests: 41,
+              successes: 36,
+              failures: 5,
+              input_tokens: 416204,
+              output_tokens: 90039,
+              latency_ms: 778000,
+              last_request_at: UPDATED,
+              models: ['gemini-3.1-flash-lite'],
+            },
+          ],
+          by_model: [],
+          pools: [{ credential_ref: '85d2bd43', requests: 45, failures: 8 }],
+        }
+      : undefined,
+    operations: isReview
+      ? [
+          {
+            id: 'op-marking',
+            kind: 'MARKING',
+            operation_number: 1,
+            attempt_number: 1,
+            status: 'EXHAUSTED',
+            max_requests: 6,
+            reserved_requests: 6,
+            completed_requests: 1,
+            failed_requests: 5,
+            transient_retries_used: 1,
+            remaining_requests: 0,
+            models_attempted: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
+            pools: ['85d2bd43'],
+            previous_operation_id: null,
+            opened_at: UPDATED,
+            closed_at: null,
+          },
+          {
+            id: 'op-verification',
+            kind: 'VERIFICATION',
+            operation_number: 1,
+            attempt_number: 1,
+            status: 'OPEN',
+            max_requests: 57,
+            reserved_requests: 41,
+            completed_requests: 36,
+            failed_requests: 5,
+            transient_retries_used: 0,
+            remaining_requests: 16,
+            models_attempted: ['gemini-3.1-flash-lite'],
+            pools: ['85d2bd43'],
+            previous_operation_id: null,
+            opened_at: UPDATED,
+            closed_at: null,
           },
         ]
       : [],
@@ -459,6 +544,32 @@ test.describe('correction job actions', () => {
     const reopened = page.getByRole('dialog', { name: 'Job detail' })
     await expect(reopened).toBeVisible()
     await expect(reopened.getByText('moved to the next model on the route')).toBeVisible()
+  })
+
+  test('the detail separates marking and verification spending and shows a spent allowance', async ({
+    page,
+  }) => {
+    await openQueue(page)
+    await jobRow(page, REVIEW_ID).getByRole('button', { name: 'Detail' }).click()
+
+    const detail = page.getByRole('dialog', { name: 'Job detail' })
+    await expect(detail).toBeVisible()
+    await expect(
+      detail.getByRole('heading', { name: /Request spending and verification budget/ }),
+    ).toBeVisible()
+    // Separate counters, not one merged number: four marking requests and 41
+    // verification requests are different allowances.
+    await expect(detail.getByText('Marking requests')).toBeVisible()
+    await expect(detail.getByText('Verification requests')).toBeVisible()
+    await expect(detail.getByText('6 / 6', { exact: true })).toBeVisible()
+    await expect(detail.getByText('41 / 57', { exact: true })).toBeVisible()
+    // A spent allowance is stated honestly, and the paper is not presented as
+    // verified.
+    await expect(detail.getByText('EXHAUSTED', { exact: true })).toBeVisible()
+    await expect(
+      detail.getByText(/A request allowance for this job is spent/),
+    ).toBeVisible()
+    await expect(detail.getByText(/Verification status: VERIFICATION_FAILED/)).toBeVisible()
   })
 
   test('Retry is enabled only for failed or suspended jobs and explains the refusal', async ({
