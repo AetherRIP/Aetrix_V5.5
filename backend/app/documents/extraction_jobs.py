@@ -203,7 +203,7 @@ class ExtractionJobService:
         fingerprint = self._fingerprint(
             extraction_type=extraction_type,
             scheme_version_id=scheme_version_id,
-            document_hash=document.content_hash,
+            document_hash=document.sha256,
             blueprint_hash=blueprint.content_hash if blueprint is not None else None,
             prompt_id=prompt_id,
             prompt_version=prompt_version,
@@ -236,7 +236,7 @@ class ExtractionJobService:
             state=ExtractionJobState.QUEUED.value,
             progress=0.0,
             source_document_id=document.id,
-            source_document_hash=document.content_hash,
+            source_document_hash=document.sha256,
             fingerprint=fingerprint,
             idempotency_key=key,
             prompt_id=prompt_id,
@@ -267,7 +267,7 @@ class ExtractionJobService:
                         str(blueprint.id) if blueprint is not None else None
                     ),
                     "document_id": str(document.id),
-                    "document_hash": document.content_hash,
+                    "document_hash": document.sha256,
                     "prompt_id": prompt_id,
                     "prompt_version": prompt_version,
                     "fingerprint": fingerprint,

@@ -778,6 +778,47 @@ def _project_operational(
     return status
 
 
+def request_policy_report(settings: Settings) -> dict[str, Any]:
+    """The effective request ceiling and what it can still reach.
+
+    Distinct model opportunities and transient retries are counted separately
+    because they are different allowances: five models each get one request, and
+    the operation gets one further retry that must not consume a model's slot.
+    ``degraded`` is true when the configured ceiling is smaller than the number
+    of enabled route entries, which means a fallback can stop with an eligible
+    model never tried.  It is reported rather than hidden.
+    """
+
+    provider = settings.provider
+    route = [
+        entry.model
+        for entry in (provider.model_chains.get("primary") or [])
+        if entry.enabled
+    ]
+    budget = provider.max_requests_per_operation
+    retries = provider.transient_retries
+    degraded = bool(route) and budget < len(route)
+    return {
+        "max_requests_per_operation": budget,
+        "route_models": route,
+        "route_length": len(route),
+        "transient_retries_per_operation": retries,
+        #: The most real requests one operation can send: every model once, then
+        #: the single retry, never past the configured ceiling.
+        "maximum_requests_per_operation": min(budget, len(route) + retries),
+        "degraded": degraded,
+        "degraded_reason": (
+            None
+            if not degraded
+            else (
+                f"MAX_REQUESTS_PER_OPERATION={budget} is below the "
+                f"{len(route)} models on the marking route, so a fallback can "
+                "stop with an eligible model unreached."
+            )
+        ),
+    }
+
+
 def fleet_overview(session: Session, settings: Settings) -> dict[str, Any]:
     credentials = CredentialRepository(session).all_credentials()
     usage = UsageRepository(session)
@@ -889,6 +930,7 @@ def fleet_overview(session: Session, settings: Settings) -> dict[str, Any]:
         # and why.  Neither adds credential quotas up into a Google allowance.
         "model_registry": registry_report(),
         "model_scheduler": model_scheduler.scheduler_report(session, settings),
+        "request_policy": request_policy_report(settings),
         "model_note": MODEL_NOTE,
     }
 
