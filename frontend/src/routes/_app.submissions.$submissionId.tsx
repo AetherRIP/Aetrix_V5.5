@@ -59,6 +59,7 @@ const VERIFICATION_NAMES: Record<string, string> = {
   SCHEME_MATHEMATICAL: 'Scheme mathematics',
   TRANSCRIPTION: 'Independent reading',
   EVIDENCE: 'Evidence in script',
+  CRITERION: 'Criterion against page',
   DOUBLE_CHECK: 'Second examiner',
 }
 
@@ -77,6 +78,15 @@ function verificationTone(verification: Verification): Tone {
   if (kind === 'TRANSCRIPTION' || kind === 'EVIDENCE') {
     if (status === 'PASS' || status === 'AGREES') return 'ok'
     if (status === 'FAIL' || status === 'DIFFERS') return 'attention'
+    return 'neutral'
+  }
+  if (kind === 'CRITERION') {
+    if (status === 'PASS') return 'ok'
+    if (status === 'FAIL') return 'attention'
+    // NOT_RUN and UNVERIFIABLE are not passes: they are checks that did not
+    // establish the mark, and they are shown as attention when an award rests
+    // on them. The status text is what distinguishes them.
+    if (status === 'UNVERIFIABLE' || status === 'NOT_RUN') return 'attention'
     return 'neutral'
   }
   if (kind === 'DOUBLE_CHECK') {
@@ -187,6 +197,18 @@ function verificationMessage(verification: Verification): string {
       return 'At least one quotation was not found in the independent reading of the page. The award is not changed; a person decides.'
     }
     return 'The quoted evidence could not be checked against an independent reading.'
+  }
+  if (verification.kind === 'CRITERION') {
+    if (status === 'PASS') {
+      return 'The page-anchored check read the original page and found that the writing satisfies each mark point it was given. It is a model reading of the ink, not a teacher certification.'
+    }
+    if (status === 'FAIL') {
+      return 'The page-anchored check found that the writing does not satisfy at least one awarded mark point. The award is not changed; a person decides.'
+    }
+    if (status === 'NOT_RUN') {
+      return 'The page-anchored check did not run for this question, so nothing has verified the writing against its criteria. The award is not changed; a person decides.'
+    }
+    return 'The page could not establish whether the writing satisfies the criteria: it was ambiguous, illegible or incomplete. The award is not changed; a person decides.'
   }
   if (verification.kind === 'SCHEME_MATHEMATICAL') {
     const student = textField(detail, 'student_expression')

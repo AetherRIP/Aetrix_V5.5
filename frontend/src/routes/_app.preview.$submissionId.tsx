@@ -71,6 +71,17 @@ function verificationTone(verification: PreviewVerification): 'ok' | 'attention'
     if (verification.status === 'DIFFERS') return 'attention'
     return 'neutral'
   }
+  if (verification.kind === 'CRITERION') {
+    if (verification.status === 'PASS') return 'ok'
+    if (
+      verification.status === 'FAIL' ||
+      verification.status === 'UNVERIFIABLE' ||
+      verification.status === 'NOT_RUN'
+    ) {
+      return 'attention'
+    }
+    return 'neutral'
+  }
   if (verification.status === 'AGREES') return 'ok'
   if (verification.status === 'DISAGREES') return 'attention'
   return 'neutral'
@@ -138,6 +149,18 @@ function verificationText(verification: PreviewVerification): string {
       return 'At least one quotation was not found in the independent reading of the page. The award is not changed; a person decides.'
     }
     return `Evidence check recorded ${verification.status}.`
+  }
+  if (verification.kind === 'CRITERION') {
+    if (verification.status === 'PASS') {
+      return 'The original page was read against the mark points, and the writing satisfies them. This is a model reading, not a teacher certification.'
+    }
+    if (verification.status === 'FAIL') {
+      return 'The original page does not satisfy at least one awarded mark point. The award is not changed; a person decides.'
+    }
+    if (verification.status === 'NOT_RUN') {
+      return 'The page-anchored check did not run, so nothing verified the writing against its criteria.'
+    }
+    return 'The page could not establish whether the writing satisfies the criteria. A person decides.'
   }
   if (verification.kind === 'DOUBLE_CHECK') {
     const first = numberDetail(verification, 'first_awarded')
