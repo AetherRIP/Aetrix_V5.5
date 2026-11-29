@@ -909,6 +909,73 @@ test.describe('verification UI', () => {
     await row.screenshot({ path: `${SHOTS}/08-evidence-and-reason.png` })
   })
 
+  test('a page-anchored verdict names its mark point, page and observation', async ({ page }) => {
+    const questions = paperQuestions().filter(
+      (item) => item.question_id === '2a' || item.question_id === '2b',
+    )
+    await openReview(page, {
+      payload: results({
+        questions,
+        verifications: [
+          verification('2a', 'CRITERION', 'FAIL', {
+            status: 'FAIL',
+            reason: 'CRITERION_NOT_SATISFIED',
+            observation: {
+              writing: '20x^3 - 31x^2 + 63x - 18',
+              ambiguities: [],
+              pages_inspected: [5],
+            },
+            criteria: [
+              {
+                reference: 'A1#3',
+                status: 'FAIL',
+                marks: 1,
+                observation: {
+                  writing: '20x^3 - 31x^2 + 63x - 18',
+                  page: 5,
+                  blank: false,
+                  ambiguities: [],
+                },
+                explanation: 'The x term reads +63x; the scheme requires -81x.',
+              },
+            ],
+            page: { source: 'CITED', selected: [5], supplied: [5] },
+            model: 'a model the interface does not name',
+            attempts: 1,
+          }),
+          verification('2b', 'CRITERION', 'NOT_RUN', {
+            status: 'NOT_RUN',
+            reason: 'BUDGET_EXHAUSTED',
+            reference: ['A1#1'],
+          }),
+        ],
+        reviews: [],
+      }),
+    })
+
+    const failed = questionRow(page, '2a')
+    await expect(failed.getByText('Criterion against page · FAIL', { exact: true })).toBeVisible()
+    await expect(failed.getByText(/A1#3/)).toBeVisible()
+    await expect(failed.getByText(/on page 5/)).toBeVisible()
+    await expect(failed.getByText(/63x - 18/)).toBeVisible()
+    await expect(failed.getByText(/the scheme requires -81x/)).toBeVisible()
+
+    await showQuestion(page, '2b')
+    const skipped = questionRow(page, '2b')
+    await expect(
+      skipped.getByText('Criterion against page · NOT_RUN', { exact: true }),
+    ).toBeVisible()
+    await expect(skipped.getByText(/BUDGET_EXHAUSTED/)).toBeVisible()
+    await expect(skipped.getByText(/did not run/)).toBeVisible()
+    // A check that did not run is never phrased as one that found the writing
+    // satisfied the mark points.
+    await expect(skipped.getByText(/satisfies each mark point/)).toHaveCount(0)
+
+    await showQuestion(page, '2a')
+    await failed.scrollIntoViewIfNeeded()
+    await failed.screenshot({ path: `${SHOTS}/09-criterion-verdicts.png` })
+  })
+
   test('the paper-level verification status carries its severity', async ({ page }) => {
     await openReview(page, { verificationStatus: 'VERIFICATION_FAILED' })
 

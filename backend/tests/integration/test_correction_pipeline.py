@@ -3258,7 +3258,12 @@ class CriterionProvider(StubProvider):
         self.adjudicated: list[str] = []
 
     def generate(self, request, api_key):
-        if "ORIGINAL page image" not in request.prompt:
+        # The adjudication prompt asset is recognised by its own title, not by
+        # text that also appears in the request's instruction part: a marking
+        # request carries no such title, and the stage's instructions are a
+        # separate input, so matching either could route one stage's reply to
+        # the other's parser.
+        if "page-anchored criterion adjudication" not in request.prompt:
             return super().generate(request, api_key)
         task = next(
             (

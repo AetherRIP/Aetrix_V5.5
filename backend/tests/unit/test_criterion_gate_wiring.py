@@ -359,6 +359,26 @@ class TestApprovalPath:
 
         assert caught.value.details["questions"] == ["1b"]
 
+    def test_a_cleared_review_flag_does_not_unblock_approval(self) -> None:
+        # Every row here has review_required=False: the reviewer has resolved the
+        # flag, but the stored verdict still contradicts the award.  Approval
+        # reads the record, so clearing the flag cannot approve a failed check.
+        rows = [_row("1a", 2), _row("1b", 3)]
+        assert not any(row.review_required for row in rows)
+
+        with pytest.raises(AppError) as caught:
+            self._approve(
+                rows=rows,
+                records=[
+                    _record("1a", ca.VERDICT_PASS),
+                    _record("1b", ca.VERDICT_FAIL),
+                ],
+                required=True,
+            )
+
+        assert caught.value.code is ErrorCode.CONFLICT
+        assert caught.value.details["questions"] == ["1b"]
+
     def test_a_paper_without_the_requirement_is_not_blocked_by_this_gate(self) -> None:
         # Approval still fails, but for the *other* reason: the paper has no row
         # for question 1b.  What this asserts is that the criterion gate did not

@@ -98,6 +98,41 @@ function textDetail(verification: PreviewVerification, key: string): string | nu
 }
 
 /**
+ * The mark points behind a page-anchored verdict, quoted from the stored record.
+ *
+ * The preview has to show what the check actually found — the criterion, the
+ * page, the writing read there and the model's reason — because the summary
+ * sentence alone cannot tell a reviewer which mark point is in doubt.
+ */
+function criterionVerdicts(verification: PreviewVerification) {
+  const entries = verification.detail['criteria']
+  if (!Array.isArray(entries)) return []
+  const rows: { reference: string; status: string; page: number | null; writing: string | null; explanation: string | null }[] = []
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const reference = typeof record['reference'] === 'string' ? record['reference'].trim() : ''
+    if (!reference) continue
+    const raw = record['observation']
+    const observation = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    rows.push({
+      reference,
+      status: typeof record['status'] === 'string' ? record['status'] : 'UNKNOWN',
+      page: typeof observation['page'] === 'number' ? observation['page'] : null,
+      writing:
+        typeof observation['writing'] === 'string' && observation['writing'].trim()
+          ? observation['writing'].trim()
+          : null,
+      explanation:
+        typeof record['explanation'] === 'string' && record['explanation'].trim()
+          ? record['explanation'].trim()
+          : null,
+    })
+  }
+  return rows
+}
+
+/**
  * What a verification record actually says. Each message quotes the stored
  * detail and never upgrades a check into a stronger claim than it made.
  */
@@ -902,6 +937,21 @@ function CorrectionPreviewPage() {
                                 {verification.kind.replace(/_/g, ' ')} · {verification.status}
                               </span>
                               <span>{verificationText(verification)}</span>
+                              {verification.kind === 'CRITERION' && criterionVerdicts(verification).length ? (
+                                <ul className="cp-checks__criteria">
+                                  {criterionVerdicts(verification).map((verdict, index) => (
+                                    <li key={`${verdict.reference}-${index}`}>
+                                      <span className="mono">{verdict.reference}</span> ·{' '}
+                                      {verdict.status}
+                                      {verdict.page === null ? '' : ` on page ${verdict.page}`}
+                                      {verdict.writing
+                                        ? ` — read “${verdict.writing}”`
+                                        : ' — no writing was recorded'}
+                                      {verdict.explanation ? `. ${verdict.explanation}` : ''}
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : null}
                             </li>
                           ))}
                         </ul>

@@ -525,6 +525,36 @@ input[type='file'].app-input::file-selector-button {
   color: var(--text-2);
 }
 
+.rd-verifications__body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* each mark point the page check judged, with the page and the writing it read */
+.rd-verifications__criteria {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.rd-verifications__criteria li {
+  padding-left: var(--s-3);
+  border-left: 2px solid var(--line-strong);
+}
+
+.rd-verifications__note {
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
 /* an undecided question states its state, never a numeral */
 .rd-row__state {
   font-size: 0.6875rem;

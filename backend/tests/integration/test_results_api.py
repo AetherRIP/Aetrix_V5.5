@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from app.core.config import get_settings
 from app.core.security import Principal
 from app.db.models import (
@@ -18,6 +19,7 @@ from app.jobs.service import JobService
 from app.schemas.api import CorrectionCreate
 from app.storage.local import LocalStorage
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from tests.support import make_png
 
@@ -1097,6 +1099,52 @@ def _criterion_records(db_session, job, statuses: dict[str, str]) -> None:
             )
         )
     db_session.commit()
+
+
+def test_a_duplicate_criterion_record_cannot_replace_the_first(
+    identity, paper, db_session
+) -> None:
+    """One verdict per question, enforced by the database and not by ordering.
+
+    ``records_from_rows`` groups by question and kind, so a second row for the
+    same pair would silently decide which verdict counts.  The unique constraint
+    makes that impossible: a retry cannot turn a stored FAIL into a PASS.
+    """
+    job, _, _ = _completed_job(paper, identity, db_session)
+    db_session.add(
+        VerificationResult(
+            tenant_id=job.tenant_id,
+            job_id=job.id,
+            question_id="1a",
+            kind="CRITERION",
+            status="FAIL",
+            detail={"status": "FAIL"},
+        )
+    )
+    db_session.commit()
+    db_session.add(
+        VerificationResult(
+            tenant_id=job.tenant_id,
+            job_id=job.id,
+            question_id="1a",
+            kind="CRITERION",
+            status="PASS",
+            detail={"status": "PASS"},
+        )
+    )
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    stored = db_session.scalars(
+        select(VerificationResult).where(
+            VerificationResult.job_id == job.id,
+            VerificationResult.question_id == "1a",
+            VerificationResult.kind == "CRITERION",
+        )
+    ).all()
+    assert [row.status for row in stored] == ["FAIL"]
 
 
 def test_approval_needs_a_criterion_pass_for_every_awarded_question(

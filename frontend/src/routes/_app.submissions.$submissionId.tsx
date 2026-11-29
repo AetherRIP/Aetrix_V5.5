@@ -44,6 +44,92 @@ function textField(detail: Record<string, unknown>, key: string): string | null 
   return typeof value === 'string' && value.trim() ? value : null
 }
 
+/** One mark point's stored page-anchored verdict, as a reviewer needs it. */
+type CriterionVerdictRow = {
+  reference: string
+  status: string
+  page: number | null
+  writing: string | null
+  explanation: string | null
+}
+
+function criterionVerdictRows(detail: Record<string, unknown>): CriterionVerdictRow[] {
+  const entries = detail['criteria']
+  if (!Array.isArray(entries)) return []
+  const rows: CriterionVerdictRow[] = []
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const reference = typeof record['reference'] === 'string' ? record['reference'].trim() : ''
+    if (!reference) continue
+    const raw = record['observation']
+    const observation = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    rows.push({
+      reference,
+      status: typeof record['status'] === 'string' ? record['status'] : 'UNKNOWN',
+      page: typeof observation['page'] === 'number' ? observation['page'] : null,
+      writing:
+        typeof observation['writing'] === 'string' && observation['writing'].trim()
+          ? observation['writing'].trim()
+          : null,
+      explanation:
+        typeof record['explanation'] === 'string' && record['explanation'].trim()
+          ? record['explanation'].trim()
+          : null,
+    })
+  }
+  return rows
+}
+
+/**
+ * The mark points behind a page-anchored verdict.
+ *
+ * A reviewer has to see which criterion was judged, which page carried the
+ * writing, what was actually read there and why the model decided. The summary
+ * sentence cannot be acted on by itself, and a verdict that recorded no writing
+ * says so rather than leaving a blank that reads like agreement.
+ */
+function CriterionVerdicts({
+  detail,
+  status,
+}: {
+  detail: Record<string, unknown>
+  status: string
+}) {
+  const verdicts = criterionVerdictRows(detail)
+  const reason = status === 'PASS' ? null : textField(detail, 'reason')
+  const failure = textField(detail, 'failure')
+  const failureCode = failure ? (failure.split(':')[0] ?? '').trim() : null
+  if (!verdicts.length && !reason && !failureCode) return null
+  return (
+    <>
+      {verdicts.length ? (
+        <ul className="rd-verifications__criteria">
+          {verdicts.map((verdict, index) => (
+            <li key={`${verdict.reference}-${index}`}>
+              <span className="mono">{verdict.reference}</span> · {verdict.status}
+              {verdict.page === null ? '' : ` on page ${verdict.page}`}
+              {verdict.writing ? ` — read “${verdict.writing}”` : ' — no writing was recorded'}
+              {verdict.explanation ? `. ${verdict.explanation}` : ''}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {reason ? (
+        <p className="rd-verifications__note">
+          Recorded reason: <span className="mono">{reason}</span>
+        </p>
+      ) : null}
+      {failureCode ? (
+        <p className="rd-verifications__note">
+          The page reading could not be bought ({failureCode}), so nothing checked this award
+          against the page.
+        </p>
+      ) : null}
+    </>
+  )
+}
+
 type Tone = 'ok' | 'attention' | 'neutral'
 
 /**
@@ -493,7 +579,15 @@ function QuestionRow({
                 <span className="chip app-chip" data-tone={verificationTone(verification)}>
                   {verificationLabel(verification)}
                 </span>
-                <span>{verificationMessage(verification)}</span>
+                <div className="rd-verifications__body">
+                  <span>{verificationMessage(verification)}</span>
+                  {verification.kind === 'CRITERION' ? (
+                    <CriterionVerdicts
+                      detail={verification.detail}
+                      status={verification.status}
+                    />
+                  ) : null}
+                </div>
               </li>
             ))}
           </ul>

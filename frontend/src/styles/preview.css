@@ -1136,6 +1136,23 @@ details[open] > .cp-block__summary::after {
   border-top: 0;
 }
 
+/* the per-mark-point verdicts a page-anchored record carries */
+.cp-checks__criteria {
+  flex-basis: 100%;
+  display: grid;
+  gap: 3px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cp-checks__criteria li {
+  padding: 0 0 0 var(--s-3);
+  border-top: 0;
+  border-left: 2px solid var(--line-strong);
+  color: var(--text-3);
+}
+
 .cp-archive {
   display: grid;
   gap: var(--s-2);
