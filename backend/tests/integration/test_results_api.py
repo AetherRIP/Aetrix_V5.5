@@ -7,7 +7,13 @@ from datetime import UTC, datetime, timedelta
 
 from app.core.config import get_settings
 from app.core.security import Principal
-from app.db.models import Document, DocumentPage, JobApproval, QuestionResult
+from app.db.models import (
+    Document,
+    DocumentPage,
+    JobApproval,
+    QuestionResult,
+    VerificationResult,
+)
 from app.jobs.service import JobService
 from app.schemas.api import CorrectionCreate
 from app.storage.local import LocalStorage
@@ -1076,3 +1082,83 @@ def test_a_historical_approval_is_not_rechecked_for_coverage(
     response = client.post(f"/api/v1/corrections/{job.id}/approve", headers=headers, json={})
     assert response.status_code == 200, response.text
     assert response.json()["totals"]["approved"] is True
+
+
+def _criterion_records(db_session, job, statuses: dict[str, str]) -> None:
+    for question_id, status in statuses.items():
+        db_session.add(
+            VerificationResult(
+                tenant_id=job.tenant_id,
+                job_id=job.id,
+                question_id=question_id,
+                kind="CRITERION",
+                status=status,
+                detail={"status": status},
+            )
+        )
+    db_session.commit()
+
+
+def test_approval_needs_a_criterion_pass_for_every_awarded_question(
+    client, identity, auth_headers, paper, db_session
+) -> None:
+    headers = auth_headers(identity.user_a)
+    job, _, _ = _completed_job(paper, identity, db_session)
+    job.criterion_adjudication_status = "REQUIRED"
+    db_session.commit()
+    _criterion_records(
+        db_session,
+        job,
+        {"1a": "PASS", "1b": "NOT_RUN", "2": "PASS"},
+    )
+
+    refused = client.post(f"/api/v1/corrections/{job.id}/approve", headers=headers, json={})
+
+    assert refused.status_code == 409, refused.text
+    details = refused.json()["error"]["details"]
+    assert details["questions"] == ["1b"]
+    assert any("did not run" in reason for reason in details["reasons"])
+
+
+def test_an_approved_paper_with_every_criterion_passed_is_allowed(
+    client, identity, auth_headers, paper, db_session
+) -> None:
+    headers = auth_headers(identity.user_a)
+    job, _, _ = _completed_job(paper, identity, db_session)
+    job.criterion_adjudication_status = "REQUIRED"
+    db_session.commit()
+    _criterion_records(db_session, job, {"1a": "PASS", "1b": "PASS", "2": "PASS"})
+
+    approved = client.post(f"/api/v1/corrections/{job.id}/approve", headers=headers, json={})
+
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["totals"]["approved"] is True
+
+
+def test_a_missing_criterion_record_blocks_approval(
+    client, identity, auth_headers, paper, db_session
+) -> None:
+    headers = auth_headers(identity.user_a)
+    job, _, _ = _completed_job(paper, identity, db_session)
+    job.criterion_adjudication_status = "REQUIRED"
+    db_session.commit()
+    # Question 1b has no record at all: a missing check is not a pass.
+    _criterion_records(db_session, job, {"1a": "PASS", "2": "PASS"})
+
+    refused = client.post(f"/api/v1/corrections/{job.id}/approve", headers=headers, json={})
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["details"]["questions"] == ["1b"]
+
+
+def test_a_paper_marked_before_the_stage_is_not_retroactively_refused(
+    client, identity, auth_headers, paper, db_session
+) -> None:
+    headers = auth_headers(identity.user_a)
+    job, _, _ = _completed_job(paper, identity, db_session)
+    # No criterion_adjudication_status: the paper predates the stage, so the
+    # stored fact says verification was not required and approval is not blocked
+    # by a check that did not exist when it was marked.
+    approved = client.post(f"/api/v1/corrections/{job.id}/approve", headers=headers, json={})
+
+    assert approved.status_code == 200, approved.text

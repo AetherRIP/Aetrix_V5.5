@@ -135,7 +135,14 @@ class StubProvider:
         )
 
 
-def _settings(tmp_path, *, transcription: bool = False, gate: bool = False, **overrides):
+def _settings(
+    tmp_path,
+    *,
+    transcription: bool = False,
+    gate: bool = False,
+    criterion: bool = False,
+    **overrides,
+):
     """Per-question settings for a suite that pins the per-question engine.
 
     Whole paper is the product default now, but every test here drives one
@@ -194,6 +201,10 @@ def _settings(tmp_path, *, transcription: bool = False, gate: bool = False, **ov
             # would replace each test's own subject with that one outcome.  The
             # gate has its own tests below, which ask for it explicitly.
             "require_evidence_for_award": gate,
+            # The page-anchored stage is off in the product until it has been
+            # validated on images; a test that exercises it asks for it, so no
+            # other test starts paying for an unvalidated check.
+            "criterion_adjudication_enabled": criterion,
         }
     )
     return settings.model_copy(update={"marking": marking})
@@ -3202,3 +3213,234 @@ def test_a_checked_quotation_keeps_its_question_out_of_the_gate(
     assert outcome.state is (
         JobState.FINALIZING if not gate["ungrounded"] else JobState.REVIEW_REQUIRED
     ), outcome.detail
+
+
+# -- page-anchored criterion adjudication ------------------------------------
+
+
+def _adjudicated(
+    reference: str,
+    *,
+    verdict: str = "PASS",
+    observed: str = "2x + 6 = 12",
+    blank: bool = False,
+    satisfied: bool = True,
+) -> dict:
+    return {
+        "reference": reference,
+        "page": 1,
+        "observed_writing": observed,
+        "blank": blank,
+        "ambiguities": [],
+        "satisfied": satisfied,
+        "verdict": verdict,
+        "explanation": "read from the page",
+    }
+
+
+class CriterionProvider(StubProvider):
+    """Answers the page-anchored adjudication prompt from a fixture.
+
+    The marking request is answered by the parent stub.  The adjudication
+    request is recognised by its own prompt asset, never by the question, so a
+    fixture cannot accidentally answer one stage with the other's reply.
+    """
+
+    def __init__(
+        self,
+        criteria: dict[str, list[dict]],
+        *,
+        omit: dict[str, list[str]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.criteria = criteria
+        self.omit = omit or {}
+        self.adjudicated: list[str] = []
+
+    def generate(self, request, api_key):
+        if "ORIGINAL page image" not in request.prompt:
+            return super().generate(request, api_key)
+        task = next(
+            (
+                part.text
+                for part in request.inputs
+                if part.text and part.text.startswith("Question: ")
+            ),
+            "",
+        )
+        question_id = task.splitlines()[0].split(":", 1)[1].strip()
+        self.calls += 1
+        self.adjudicated.append(question_id)
+        omitted = set(self.omit.get(question_id, []))
+        entries = [
+            dict(item)
+            for item in self.criteria.get(question_id, [])
+            if item["reference"] not in omitted
+        ]
+        payload = {
+            "question_id": question_id,
+            "reading": {
+                "observed_writing": "x = 3",
+                "ambiguities": [],
+                "pages_inspected": [1],
+            },
+            "criteria": entries,
+        }
+        return LLMResponse(
+            text=json.dumps(payload),
+            model=request.model,
+            usage=TokenUsage(input_tokens=50, output_tokens=50),
+            finish_reason="STOP",
+            provider_request_id=f"stub-adjudicate-{self.calls}",
+            latency_ms=1,
+        )
+
+
+ALL_PASS_CRITERIA = {
+    "1a": [_adjudicated("M1#1"), _adjudicated("A1#2")],
+    "1b": [
+        _adjudicated("M1#1"),
+        _adjudicated("M2#2"),
+        _adjudicated("A1#3"),
+    ],
+}
+
+
+def test_a_page_anchored_pass_verifies_each_awarded_mark_point(
+    monkeypatch, session_factory, db_session, paper, identity, provider_credential, tmp_path
+) -> None:
+    _page(db_session, paper, identity, settings := _settings(tmp_path, criterion=True))
+    job = _job(db_session, paper, identity, key="criterion-pass")
+    provider = CriterionProvider(ALL_PASS_CRITERIA)
+
+    outcome = _run(monkeypatch, session_factory, job.id, settings, provider)
+
+    assert outcome.state is JobState.FINALIZING, outcome.detail
+    # Three marking requests, then one adjudication request per awarded question.
+    assert provider.adjudicated == ["1a", "1b"]
+    assert outcome.detail["criterion_gate"]["blocked"] == []
+    assert outcome.detail["criterion_adjudication"]["passed"] == 2
+
+    db_session.expire_all()
+    stored = db_session.get(CorrectionJob, job.id)
+    assert stored.criterion_adjudication_status == "REQUIRED"
+    records = {
+        record.question_id: record
+        for record in db_session.scalars(
+            select(VerificationResult).where(
+                VerificationResult.job_id == job.id,
+                VerificationResult.kind == "CRITERION",
+            )
+        )
+    }
+    assert set(records) == {"1a", "1b"}
+    assert records["1a"].status == "PASS"
+    assert records["1a"].detail["page"]["supplied"] == [1]
+    assert records["1a"].detail["model"] == "gemini-3.5-flash-lite"
+    assert records["1a"].detail["prompt_version"] == (
+        "aetrix_v5_5_criterion_adjudication:v1"
+    )
+    assert records["1a"].detail["prompt_sha256"]
+    assert records["1a"].detail["usage_id"]
+    assert records["1a"].detail["started_at"] <= records["1a"].detail["finished_at"]
+    assert records["1a"].detail["criteria"][0]["reference"] == "M1#1"
+    assert records["1a"].detail["criteria"][0]["observation"]["page"] == 1
+
+    # A resumed execution does not buy the same page reading twice.
+    again = _run(monkeypatch, session_factory, job.id, settings, provider)
+    assert provider.adjudicated == ["1a", "1b"], again.detail
+
+
+def test_a_contradicted_criterion_keeps_the_award_and_blocks_approval(
+    monkeypatch, session_factory, db_session, paper, identity, provider_credential, tmp_path
+) -> None:
+    _page(db_session, paper, identity, settings := _settings(tmp_path, criterion=True))
+    job = _job(db_session, paper, identity, key="criterion-fail")
+    provider = CriterionProvider(
+        {
+            "1a": [
+                _adjudicated("M1#1"),
+                _adjudicated(
+                    "A1#2",
+                    verdict="FAIL",
+                    observed="x = 4",
+                    satisfied=False,
+                ),
+            ],
+            "1b": ALL_PASS_CRITERIA["1b"],
+        }
+    )
+
+    outcome = _run(monkeypatch, session_factory, job.id, settings, provider)
+
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
+    db_session.expire_all()
+    rows = {
+        row.question_id: row
+        for row in ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id)
+    }
+    assert rows["1a"].awarded_marks == 2, "the page check never changes an award"
+    assert rows["1a"].processing_state == "NEEDS_REVIEW"
+    assert rows["1b"].review_required is False, "an unrelated question is untouched"
+    concern = next(
+        item for item in rows["1a"].scheme_concerns if item["code"] == "CRITERION_CONTRADICTED"
+    )
+    assert concern["severity"] == "DEFINITE_MISMATCH"
+    record = db_session.scalar(
+        select(VerificationResult).where(
+            VerificationResult.job_id == job.id,
+            VerificationResult.question_id == "1a",
+            VerificationResult.kind == "CRITERION",
+        )
+    )
+    assert record.status == "FAIL"
+    assert record.detail["criteria"][1]["observation"]["writing"] == "x = 4"
+
+    from app.correction import criterion_adjudication
+    from app.correction import verification_status as verification_completeness
+
+    block = criterion_adjudication.approval_block(
+        list(rows.values()),
+        verification_completeness.records_from_rows(
+            ResultRepository(db_session).verifications(job.id)
+        ),
+        required=True,
+    )
+    assert block.blocked is True
+    assert block.questions == ("1a",)
+
+
+def test_a_criterion_the_reply_omits_is_not_run_and_blocks_approval(
+    monkeypatch, session_factory, db_session, paper, identity, provider_credential, tmp_path
+) -> None:
+    _page(db_session, paper, identity, settings := _settings(tmp_path, criterion=True))
+    job = _job(db_session, paper, identity, key="criterion-not-run")
+    provider = CriterionProvider(ALL_PASS_CRITERIA, omit={"1b": ["A1#3"]})
+
+    outcome = _run(monkeypatch, session_factory, job.id, settings, provider)
+
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
+    db_session.expire_all()
+    record = db_session.scalar(
+        select(VerificationResult).where(
+            VerificationResult.job_id == job.id,
+            VerificationResult.question_id == "1b",
+            VerificationResult.kind == "CRITERION",
+        )
+    )
+    assert record.status == "NOT_RUN"
+    omitted = next(
+        item
+        for item in record.detail["criteria"]
+        if item["reference"] == "A1#3"
+    )
+    assert omitted["status"] == "NOT_RUN"
+    assert omitted["reason"] == "CRITERION_NOT_IN_REPLY"
+    rows = {
+        row.question_id: row
+        for row in ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id)
+    }
+    assert any(
+        item["code"] == "CRITERION_NOT_RUN" for item in rows["1b"].scheme_concerns
+    )
+    assert outcome.detail["criterion_gate"]["blocked"] == ["1b"]
