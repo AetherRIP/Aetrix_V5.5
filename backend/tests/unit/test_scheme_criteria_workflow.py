@@ -141,7 +141,10 @@ def test_the_transcription_prompt_is_registered_and_matches_its_hash() -> None:
 
     asset = registry.load("scheme_criteria_extraction")
 
-    assert asset.version == 1
+    # v2 adds the batch page-provenance rules; v1 remains loadable for a caller
+    # that pins it explicitly.
+    assert asset.version == 2
+    assert registry.load("scheme_criteria_extraction", 1).version == 1
     assert asset.model_role == "primary"
     assert "mark points" in asset.content
     # The registry refuses an asset whose bytes differ from the manifest, so a

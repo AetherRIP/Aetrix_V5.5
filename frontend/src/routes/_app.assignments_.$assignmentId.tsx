@@ -9,6 +9,7 @@ import { useCapability } from '../lib/capabilities'
 import type {
   Assignment,
   Blueprint,
+  ExtractionBatch,
   Job,
   SchemeCriterion,
   SchemeVersion,
@@ -94,6 +95,9 @@ function AssignmentDetail() {
   const [criterionText, setCriterionText] = useState('')
   const [criterionAnswer, setCriterionAnswer] = useState('')
   const [editingCriterion, setEditingCriterion] = useState<string | null>(null)
+  // What the last extraction actually read: one row per provider request.  A
+  // long scheme is split into batches, so "extracted" alone would hide how.
+  const [batches, setBatches] = useState<ExtractionBatch[]>([])
 
   const approvedScheme =
     schemesState.state === 'ok'
@@ -200,17 +204,26 @@ function AssignmentDetail() {
   async function extractCriteria() {
     if (!session.token || !reviewScheme || !blueprint || blueprint.status !== 'APPROVED') return
     setBusy(true)
-    setMessage(null)
+    setMessage(
+      'Extracting the printed mark points. A long scheme is read in batches of up to ' +
+        '24 original pages and merged when every batch finishes.',
+    )
     const result = await examService.extractSchemeCriteria(reviewScheme.id, blueprint.id, {
       token: session.token,
     })
     setBusy(false)
     if (result.status === 'ok') {
       const { coverage } = result.data
+      const read = result.data.batches ?? []
+      setBatches(read)
       setMessage(
         `Transcribed ${result.data.criteria.length} mark points covering ` +
           `${coverage.questions} questions and ${coverage.total_criteria} of ` +
-          `${coverage.total_expected} marks. Review them, then approve.`,
+          `${coverage.total_expected} marks` +
+          (read.length > 1
+            ? `, read in ${read.length} batches and merged in page order.`
+            : '.') +
+          ' Review them, then approve.',
       )
       reloadCriteria()
     } else {
@@ -330,11 +343,20 @@ function AssignmentDetail() {
   async function extractBlueprint() {
     if (!examId || !session.token || !approvedScheme) return
     setBusy(true)
-    setMessage(null)
+    setMessage(
+      'Extracting the question structure. A long scheme is read in batches of up to ' +
+        '24 original pages and merged when every batch finishes.',
+    )
     const result = await examService.extract(examId, approvedScheme.id, { token: session.token })
     setBusy(false)
     if (result.status === 'ok') {
-      setMessage('Blueprint extracted as a draft. Check the question marks, then approve it.')
+      const read = result.data.batches ?? []
+      setBatches(read)
+      setMessage(
+        'Blueprint extracted as a draft' +
+          (read.length > 1 ? ` from ${read.length} batches` : '') +
+          '. Check the question marks, then approve it.',
+      )
       reloadBlueprint()
     } else {
       setMessage(result.reason)
@@ -670,6 +692,59 @@ function AssignmentDetail() {
                 </span>
               </div>
             </Panel>
+
+            {batches.length ? (
+              <Panel
+                title="Extraction batches"
+                note={`${batches.length} request(s), original page numbers preserved`}
+              >
+                <p className="app-card__body">
+                  A scheme longer than one request is read in batches of up to 24 original
+                  pages and merged deterministically. The state below is what the engine
+                  recorded for each request; a failed batch leaves the scheme incomplete.
+                </p>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <caption className="visually-hidden">Extraction batches</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Batch</th>
+                        <th scope="col">Original pages</th>
+                        <th scope="col">State</th>
+                        <th scope="col">Attempts</th>
+                        <th scope="col">Model</th>
+                        <th scope="col">Duration</th>
+                        <th scope="col">Key pool</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {batches.map((batch) => (
+                        <tr key={batch.number}>
+                          <td className="mono">{batch.number}</td>
+                          <td className="mono">
+                            {batch.pages.length
+                              ? `${batch.pages[0]}–${batch.pages[batch.pages.length - 1]}`
+                              : '—'}
+                          </td>
+                          <td>
+                            <span
+                              className="chip app-chip"
+                              data-tone={batch.state === 'SUCCEEDED' ? 'ok' : 'attention'}
+                            >
+                              {batch.state}
+                            </span>
+                          </td>
+                          <td className="mono">{batch.attempts}</td>
+                          <td className="mono">{batch.model ?? '—'}</td>
+                          <td className="mono">{batch.duration_ms} ms</td>
+                          <td className="mono">{batch.pool_id ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </Panel>
+            ) : null}
 
             <Panel
               title="Extracted criteria"

@@ -16,6 +16,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
 from app.correction.scheme_criteria import (
     canonical_question_id,
@@ -24,7 +25,6 @@ from app.correction.scheme_criteria import (
     validate,
     with_resolved_question_ids,
 )
-from app.documents.service import pages_without_text_beyond
 from app.services.scheme_criteria import MAX_IMAGE_PAGES, SchemeCriteriaService
 
 
@@ -270,6 +270,7 @@ def _service(pages: list[tuple[SimpleNamespace, bytes]]) -> SchemeCriteriaServic
     service.documents = SimpleNamespace(  # type: ignore[assignment]
         page_images=lambda _tenant, _document: pages
     )
+    service.settings = get_settings()
     return service
 
 
@@ -283,35 +284,45 @@ def _blueprint() -> SimpleNamespace:
     )
 
 
-def test_pages_beyond_the_image_limit_without_text_are_refused() -> None:
+def test_pages_beyond_the_image_limit_are_planned_into_a_second_batch() -> None:
+    """The reported failure: 24 pages, then image-only pages that were refused."""
+
     total = MAX_IMAGE_PAGES + 2
     pages = [(_page(index), b"png") for index in range(1, total + 1)]
     service = _service(pages)
 
-    assert pages_without_text_beyond(pages, MAX_IMAGE_PAGES) == [
+    plan = service._plan(_document(), "tenant")
+
+    assert [len(batch.pages) for batch in plan.batches] == [MAX_IMAGE_PAGES, 2]
+    assert plan.batches[1].page_indexes == (
         MAX_IMAGE_PAGES + 1,
         MAX_IMAGE_PAGES + 2,
-    ]
-    with pytest.raises(AppError) as raised:
-        service._inputs(_document(), _blueprint())
-
-    assert raised.value.code is ErrorCode.DOCUMENT_REJECTED
-    assert raised.value.details["pages_without_text"] == [
-        MAX_IMAGE_PAGES + 1,
-        MAX_IMAGE_PAGES + 2,
-    ]
-    assert str(MAX_IMAGE_PAGES + 1) in raised.value.message
+    )
+    # No text layer, so every page of the second batch is read as an image.
+    assert plan.batches[1].image_only_pages == plan.batches[1].page_indexes
+    inputs = service._batch_inputs(plan, plan.batches[1], _blueprint())
+    assert sum(1 for part in inputs if part.image is not None) == 2
 
 
-def test_a_page_beyond_the_limit_that_has_text_is_still_sent() -> None:
+def test_a_text_page_beyond_the_limit_is_read_as_an_image_in_its_batch() -> None:
     total = MAX_IMAGE_PAGES + 1
     pages = [(_page(index), b"png") for index in range(1, total)]
     pages.append((_page(total, "M1 for the printed method"), b"png"))
 
-    inputs = _service(pages)._inputs(_document(), _blueprint())
+    service = _service(pages)
+    plan = service._plan(_document(), "tenant")
 
-    assert pages_without_text_beyond(pages, MAX_IMAGE_PAGES) == []
-    assert inputs[-1].text and "M1 for the printed method" in inputs[-1].text
-    # The first pages are still images: the text page is an addition, not a
-    # replacement for the reading the images give.
-    assert sum(1 for part in inputs if part.image is not None) == MAX_IMAGE_PAGES
+    assert [len(batch.pages) for batch in plan.batches] == [MAX_IMAGE_PAGES, 1]
+    inputs = service._batch_inputs(plan, plan.batches[1], _blueprint())
+    # The page is an image now, not a text substitute: its printed mark point is
+    # read the same way page 1's is.
+    assert sum(1 for part in inputs if part.image is not None) == 1
+    assert any(part.text and f"scheme page {total}" in part.text for part in inputs)
+
+
+def test_a_scheme_with_no_pages_is_refused_before_a_request() -> None:
+    with pytest.raises(AppError) as raised:
+        _service([])._plan(_document(), "tenant")
+
+    assert raised.value.code is ErrorCode.DOCUMENT_REJECTED
+    assert "no pages" in raised.value.message

@@ -43,6 +43,7 @@ import type {
   RetentionSweep,
   ReportDetail,
   ReportRow,
+  ExtractionBatch,
   SchemeCriteriaExtraction,
   SchemeCriterion,
   SchemeUpload,
@@ -370,8 +371,8 @@ export const examService = {
     examId: string,
     schemeVersionId: string,
     options?: Opts,
-  ): Promise<ApiResult<{ blueprint: Blueprint }>> =>
-    apiPost<{ blueprint: Blueprint }>(
+  ): Promise<ApiResult<{ blueprint: Blueprint; batches?: ExtractionBatch[] }>> =>
+    apiPost<{ blueprint: Blueprint; batches?: ExtractionBatch[] }>(
       `/api/v1/exams/${examId}/blueprint/extractions`,
       { scheme_version_id: schemeVersionId },
       options,

@@ -185,6 +185,11 @@ class ProviderCallResult:
     models_attempted: tuple[str, ...] = ()
     #: Milliseconds spent waiting for the credential lease and reservation.
     queue_wait_ms: int | None = None
+    #: The Aetrix pool the lease came from.  An identifier for the audit trail,
+    #: never the key: independent keys are separate pools and a caller that needs
+    #: to say which pool spent a request must not have to guess.
+    pool_id: str = ""
+    credential_id: uuid.UUID | None = None
 
 
 class CredentialPool:
@@ -1169,6 +1174,10 @@ class ProviderCallService:
                         model_chain_position=position,
                         models_attempted=tuple(attempted),
                         queue_wait_ms=queue_wait_ms,
+                        # Read defensively: a test doubles the lease, and an
+                        # attribution that is unknown must not fail a paid call.
+                        pool_id=getattr(lease, "pool_id", ""),
+                        credential_id=getattr(lease, "credential_id", None),
                     )
 
         if chain and not attempted and blocked and len(blocked) == len(chain):

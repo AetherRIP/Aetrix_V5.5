@@ -26,6 +26,7 @@ from ...schemas.documents import (
     DocumentMappingRequest,
     DocumentPageRead,
     DocumentRead,
+    ExtractionBatchRead,
     ProviderCallSummary,
     SchemeApprove,
     SchemeCriteriaApprove,
@@ -385,6 +386,10 @@ def extract_scheme_criteria(
         version=SchemeVersionRead.model_validate(result.version),
         criteria=[SchemeCriterionRead.model_validate(row) for row in result.criteria],
         coverage=result.coverage.describe(),
+        batches=[
+            ExtractionBatchRead.model_validate(outcome.describe())
+            for outcome in result.batches
+        ],
         provider=ProviderCallSummary(
             usage_id=provider.usage_id,
             provider=provider.provider_name,
@@ -456,6 +461,10 @@ def extract_blueprint(
     provider = result.provider
     return BlueprintExtractionRead(
         blueprint=BlueprintRead.model_validate(result.blueprint),
+        batches=[
+            ExtractionBatchRead.model_validate(outcome.describe())
+            for outcome in result.batches
+        ],
         provider=ProviderCallSummary(
             usage_id=provider.usage_id,
             provider=provider.provider_name,

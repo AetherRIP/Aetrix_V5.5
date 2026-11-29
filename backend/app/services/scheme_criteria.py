@@ -19,6 +19,7 @@ marking that skips :func:`app.correction.scheme_criteria.criteria_readiness`.
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -52,10 +53,27 @@ from ..db.models import (
     MarkSchemeVersion,
 )
 from ..db.repositories import BlueprintRepository, MarkSchemeRepository
-from ..documents.service import DocumentService, pages_without_text_beyond
+from ..db.session import get_session_factory
+from ..documents.batch_runner import (
+    BatchExecution,
+    BatchOutcome,
+    extraction_limiter,
+    payload_from,
+    run_batch_plan,
+)
+from ..documents.batches import (
+    BATCH_MAX_PAGES,
+    PagePlan,
+    PagePlanError,
+    PlannedBatch,
+    SourcePage,
+    batch_prompt_preamble,
+    plan_page_batches,
+)
+from ..documents.merging import merge_criteria
+from ..documents.service import DocumentService
 from ..prompts.registry import PromptRegistry
 from ..providers.base import LLMInput
-from ..providers.json import parse_json_text
 from ..schemas.documents import SchemeCriterionCreate, SchemeCriterionUpdate
 from ..storage.base import Storage
 from .provider_calls import ProviderCallResult, ProviderCallService
@@ -63,9 +81,11 @@ from .provider_calls import ProviderCallResult, ProviderCallService
 PROMPT_ID = "scheme_criteria_extraction"
 PURPOSE = "SCHEME_CRITERIA_EXTRACTION"
 
-#: How many scheme pages are sent as images, matching blueprint extraction.  A
-#: longer scheme still contributes its later pages as text.
-MAX_IMAGE_PAGES = 24
+#: How many original scheme pages one request carries, matching blueprint
+#: extraction.  A longer scheme is read in more requests, each of which sends
+#: every page it carries as an image; a scanned page has no text layer to fall
+#: back on.
+MAX_IMAGE_PAGES = BATCH_MAX_PAGES
 
 
 def criteria_response_schema() -> dict[str, Any]:
@@ -236,6 +256,9 @@ class CriteriaExtractionResult:
     criteria: list[MarkingCriterion]
     coverage: CoverageReport
     provider: ProviderCallResult
+    #: One record per batch, in page order, for the API and the audit trail.
+    batches: tuple[BatchOutcome, ...] = ()
+    plan: PagePlan | None = None
 
 
 class SchemeCriteriaService:
@@ -246,12 +269,17 @@ class SchemeCriteriaService:
         storage: Storage,
         registry: PromptRegistry,
         provider_calls: ProviderCallService,
+        *,
+        session_factory: Any | None = None,
     ) -> None:
         self.session = session
         self.settings = settings
         self.storage = storage
         self.registry = registry
         self.provider_calls = provider_calls
+        # Each batch runs on its own worker thread and therefore its own
+        # session; the factory is injectable for tests with their own engine.
+        self.session_factory = session_factory or get_session_factory(settings)
         self.schemes = MarkSchemeRepository(session)
         self.blueprints = BlueprintRepository(session)
         self.documents = DocumentService(session, settings, storage)
@@ -302,17 +330,32 @@ class SchemeCriteriaService:
         )
         document = self._scheme_document(principal.tenant_id, scheme)
 
-        inputs = self._inputs(document, blueprint)
-        result = self.provider_calls.call(
+        plan = self._plan(document, principal.tenant_id)
+        outcomes = self._read(
+            plan,
+            blueprint=blueprint,
             tenant_id=principal.tenant_id,
-            purpose=PURPOSE,
-            prompt_id=PROMPT_ID,
-            inputs=tuple(inputs),
             prompt_version=prompt_version,
-            response_schema=criteria_response_schema(),
-            max_output_tokens=32768,
         )
-        payload = self._parse(result)
+        failed = [outcome for outcome in outcomes if not outcome.succeeded]
+        if failed:
+            raise self._batch_refusal(plan, outcomes, failed)
+        merge = merge_criteria(
+            [(outcome.batch, outcome.payload) for outcome in outcomes if outcome.payload]
+        )
+        if not merge.ok:
+            raise AppError(
+                ErrorCode.EXTRACTION_INVALID,
+                "The transcription batches do not agree on one set of mark points, "
+                "so nothing was stored. " + "; ".join(merge.conflicts[:4]) + ".",
+                details={
+                    "plan": plan.describe(),
+                    "merge": merge.describe(),
+                    "batches": [outcome.describe() for outcome in outcomes],
+                },
+            )
+        provider = outcomes[0].provider
+        payload = merge.payload
         # The blueprint is a second, independent reading of the same printed
         # pages, so the two do not always agree on identifier decoration: this
         # reply says "1(a)" where the blueprint says "1a".  Reconciling that
@@ -330,10 +373,13 @@ class SchemeCriteriaService:
                 ErrorCode.EXTRACTION_INVALID,
                 self._coverage_refusal(coverage),
                 details={
-                    "usage_id": str(result.usage_id),
+                    "usage_id": str(provider.usage_id),
+                    "usage_ids": [str(outcome.provider.usage_id) for outcome in outcomes],
                     "problems": list(coverage.problems)[:40],
                     "shortfall": coverage.describe()["shortfall"][:40],
                     "reconciled_question_ids": resolution.renamed,
+                    "plan": plan.describe(),
+                    "merge": merge.describe(),
                 },
             )
 
@@ -353,15 +399,33 @@ class SchemeCriteriaService:
                 # The rows above are the authority; a reply whose own total
                 # disagreed is recorded so a reviewer can see the mis-count.
                 "declared_total": coverage.declared_total,
-                "usage_id": str(result.usage_id),
-                "prompt_id": result.prompt.prompt_id,
-                "prompt_version": result.prompt.version,
+                "usage_id": str(provider.usage_id),
+                "usage_ids": [str(outcome.provider.usage_id) for outcome in outcomes],
+                "prompt_id": provider.prompt.prompt_id,
+                "prompt_version": provider.prompt.version,
                 "reconciled_question_ids": resolution.renamed,
+                "plan": plan.describe(),
+                "merge": merge.describe(),
+                "pages_without_provenance": merge.warnings,
+                "batch_pages": [
+                    {
+                        "number": outcome.batch.number,
+                        "pages": list(outcome.page_indexes),
+                        "duration_ms": outcome.duration_ms,
+                        "attempts": outcome.attempts,
+                    }
+                    for outcome in outcomes
+                ],
             },
         )
         self.session.commit()
         return CriteriaExtractionResult(
-            version=version, criteria=rows, coverage=coverage, provider=result
+            version=version,
+            criteria=rows,
+            coverage=coverage,
+            provider=provider,
+            batches=tuple(outcomes),
+            plan=plan,
         )
 
     # -- approval --------------------------------------------------------
@@ -798,7 +862,33 @@ class SchemeCriteriaService:
             "extract again."
         )
 
-    def _inputs(self, document, blueprint: ExamBlueprintVersion) -> list[LLMInput]:
+    def _plan(self, document, tenant_id: uuid.UUID) -> PagePlan:
+        """The scheme's own pages, split into complete extraction batches."""
+
+        pages = self.documents.page_images(tenant_id, document.id)
+        try:
+            return plan_page_batches(
+                [
+                    SourcePage(
+                        page_index=int(page.page_index),
+                        text_excerpt=page.text_excerpt,
+                        image=image,
+                    )
+                    for page, image in pages
+                ],
+                image_budget_bytes=self.settings.extraction.image_budget_bytes,
+            )
+        except PagePlanError as error:
+            raise AppError(
+                ErrorCode.DOCUMENT_REJECTED,
+                "This scheme cannot be split into complete transcription batches, "
+                f"so nothing was transcribed: {error}",
+                details={"max_pages_per_batch": MAX_IMAGE_PAGES},
+            ) from error
+
+    def _batch_inputs(
+        self, plan: PagePlan, batch: PlannedBatch, blueprint: ExamBlueprintVersion
+    ) -> list[LLMInput]:
         expected = blueprint_leaves(blueprint.structure)
         listing = "\n".join(
             f"- {question_id}: {marks} mark(s)"
@@ -811,55 +901,107 @@ class SchemeCriteriaService:
                 f"{listing}\n\n"
                 "Transcribe the printed mark points for exactly these question "
                 "ids. Their marks must add up to the marks listed."
-            )
+            ),
+            LLMInput.text_part(batch_prompt_preamble(plan, batch)),
         ]
-        pages = self.documents.page_images(blueprint.tenant_id, document.id)
-        unreadable = pages_without_text_beyond(pages, MAX_IMAGE_PAGES)
-        if unreadable:
-            raise AppError(
-                ErrorCode.DOCUMENT_REJECTED,
-                "This scheme has more pages than transcription reads as images "
-                f"({MAX_IMAGE_PAGES}), and page(s) "
-                f"{', '.join(str(page) for page in unreadable[:10])} carry no "
-                "text layer, so their mark points would be missing from the "
-                "transcription. Nothing was transcribed; split the scheme so "
-                "every page is within the limit and extract again.",
-                details={
-                    "max_image_pages": MAX_IMAGE_PAGES,
-                    "pages_without_text": unreadable,
-                },
+        # Every page this batch carries goes in as an image.  The previous
+        # implementation sent only the first 24 pages as images and everything
+        # later as text, which is why a scanned page past page 24 reached the
+        # model as an empty string; a batch never contains such a page now.
+        for offset, page in enumerate(batch.pages):
+            inputs.append(
+                LLMInput.text_part(f"\n--- scheme page {page.page_index} ---\n")
             )
-        for index, (page, image) in enumerate(pages):
-            if index < MAX_IMAGE_PAGES:
-                inputs.append(
-                    LLMInput.text_part(f"\n--- scheme page {page.page_index} ---\n")
-                )
-                inputs.append(LLMInput.image_part(image, "image/png"))
-            else:
-                inputs.append(
-                    LLMInput.text_part(
-                        f"\n--- scheme page {page.page_index} (text only) ---\n"
-                        f"{page.text_excerpt or ''}"
-                    )
-                )
+            inputs.append(
+                LLMInput.image_part(batch.fitted.images[offset], batch.fitted.mime)
+            )
         return inputs
 
-    def _parse(self, result: ProviderCallResult) -> dict[str, Any]:
-        try:
-            payload = parse_json_text(result.response.text)
-        except ValueError as error:
-            raise AppError(
-                ErrorCode.EXTRACTION_INVALID,
-                "The model's criteria transcription was not valid JSON.",
-                details={"usage_id": str(result.usage_id)},
-            ) from error
-        if not isinstance(payload, dict):
-            raise AppError(
-                ErrorCode.EXTRACTION_INVALID,
-                "The model's criteria transcription was not a JSON object.",
-                details={"usage_id": str(result.usage_id)},
+    def _read(
+        self,
+        plan: PagePlan,
+        *,
+        blueprint: ExamBlueprintVersion,
+        tenant_id: uuid.UUID,
+        prompt_version: int | None,
+    ) -> list[BatchOutcome]:
+        """Send every batch through the unchanged provider-call path.
+
+        Each worker thread leases its own credential, so each request is charged
+        to one key pool's own budget.  The shared lock serialises only the lease
+        and reservation, never the provider call that follows it.
+        """
+
+        settings = self.settings
+        provider = self.provider_calls.provider
+        registry = self.registry
+        acquire_lock = threading.Lock()
+
+        def execute(batch: PlannedBatch) -> BatchExecution:
+            inputs = self._batch_inputs(plan, batch, blueprint)
+            with self.session_factory() as session:
+                calls = ProviderCallService(
+                    session,
+                    settings,
+                    provider,
+                    registry,
+                    acquire_lock=acquire_lock,
+                )
+                result = calls.call(
+                    tenant_id=tenant_id,
+                    purpose=PURPOSE,
+                    prompt_id=PROMPT_ID,
+                    inputs=tuple(inputs),
+                    prompt_version=prompt_version,
+                    response_schema=criteria_response_schema(),
+                    max_output_tokens=32768,
+                )
+            return BatchExecution(
+                payload=payload_from(
+                    result, label="A batch of the criteria transcription"
+                ),
+                provider=result,
             )
-        return payload
+
+        return run_batch_plan(
+            plan,
+            execute=execute,
+            concurrency=settings.extraction.max_parallel_batches,
+            max_attempts=settings.extraction.batch_max_attempts,
+            limiter=extraction_limiter(settings.extraction.max_parallel_extractions),
+        )
+
+    @staticmethod
+    def _batch_refusal(
+        plan: PagePlan, outcomes: list[BatchOutcome], failed: list[BatchOutcome]
+    ) -> AppError:
+        """A refusal that names the pages not transcribed, and stores nothing."""
+
+        provider_only = all(
+            outcome.error_code
+            in {ErrorCode.PROVIDER_UNAVAILABLE.value, ErrorCode.SERVICE_NOT_READY.value}
+            for outcome in failed
+        )
+        named = "; ".join(
+            f"batch {outcome.batch.number} ({outcome.batch.page_label}): "
+            f"{outcome.error_message or outcome.error_code or 'failed'}"
+            for outcome in failed[:4]
+        )
+        return AppError(
+            ErrorCode.PROVIDER_UNAVAILABLE if provider_only else ErrorCode.EXTRACTION_INVALID,
+            f"Nothing was transcribed: {len(failed)} of {len(outcomes)} extraction "
+            f"batch(es) did not complete, so this scheme has no complete reading. {named}."
+            + (
+                " The provider was unavailable; extract again to retry the "
+                "unfinished batches."
+                if provider_only
+                else " Review the named pages and extract again."
+            ),
+            details={
+                "plan": plan.describe(),
+                "batches": [outcome.describe() for outcome in outcomes],
+            },
+        )
 
     def _replace_rows(
         self,

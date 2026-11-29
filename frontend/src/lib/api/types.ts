@@ -363,6 +363,29 @@ export type SchemeCriterion = {
   blueprint_version_id: string | null
 }
 
+// One extraction request for a long scheme. The engine splits a scheme into
+// batches of at most 24 original pages and reads them in parallel; this is the
+// per-batch record the review screen shows.
+export type ExtractionBatch = {
+  number: number
+  pages: number[]
+  image_only_pages: number[]
+  state: string
+  attempts: number
+  duration_ms: number
+  started_at: string | null
+  finished_at: string | null
+  model: string | null
+  pool_id: string | null
+  request_id: string | null
+  usage_id: string | null
+  input_tokens: number | null
+  output_tokens: number | null
+  prompt_version: number | null
+  error_code: string | null
+  error: string | null
+}
+
 export type SchemeCriteriaExtraction = {
   version: SchemeVersion
   criteria: SchemeCriterion[]
@@ -373,6 +396,7 @@ export type SchemeCriteriaExtraction = {
     total_criteria: number
     problems: string[]
   }
+  batches?: ExtractionBatch[]
 }
 
 export type SchemeUpload = {

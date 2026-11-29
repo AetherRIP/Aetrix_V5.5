@@ -909,6 +909,31 @@ class FeatureFlags(BaseModel):
     automatic_second_pass: bool = False
 
 
+class ExtractionSettings(BaseModel):
+    """How a long mark scheme is planned and read.
+
+    ``max_parallel_batches`` bounds one extraction; ``max_parallel_extractions``
+    bounds the whole process, so two teachers submitting at once cannot multiply
+    the first one's concurrency.  Neither is a provider allowance: the per-key
+    reservation remains the only accounting that spans processes.
+    """
+
+    #: Batches of one extraction that may be in flight together.  Two is the
+    #: conservative default: it halves a long scheme's wall clock without
+    #: assuming spare provider capacity for an entire fleet.
+    max_parallel_batches: int = Field(default=2, ge=1, le=8)
+    #: Batch requests this process may make at once, across every extraction.
+    max_parallel_extractions: int = Field(default=4, ge=1, le=16)
+    #: Attempts one batch gets.  Only a provider failure is retried; a malformed
+    #: reply is deterministic and fails immediately.
+    batch_max_attempts: int = Field(default=2, ge=1, le=4)
+    #: The per-request image budget.  Below the provider's inline limit, because
+    #: the prompt, the schema and the reply share the same request.
+    image_budget_bytes: int = Field(
+        default=18 * 1024 * 1024, ge=1_000_000, le=20 * 1024 * 1024
+    )
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="AETRIX_",
@@ -935,6 +960,7 @@ class Settings(BaseSettings):
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
+    extraction: ExtractionSettings = Field(default_factory=ExtractionSettings)
     features: FeatureFlags = Field(default_factory=FeatureFlags)
 
     @field_validator("api_prefix")

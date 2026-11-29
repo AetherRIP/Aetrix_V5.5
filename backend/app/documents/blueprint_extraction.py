@@ -4,11 +4,22 @@ The result always goes through ``BlueprintService.create_extracted_draft``:
 status ``DRAFT``, a content hash, provenance and an audit event.  There is no
 code path from extraction to ``APPROVED``; a teacher must use the existing
 save-then-approve gate.
+
+A scheme longer than one request's page limit is planned into batches of at most
+:data:`app.documents.batches.BATCH_MAX_PAGES` original pages.  Every batch is a
+normal provider call through the same prompt, schema and credential lease, so
+each request is charged to its own key pool exactly as a single-page scheme was.
+The batches are merged deterministically here, without a further request, and
+the merged structure still has to satisfy the canonical blueprint schema.  A
+failed batch leaves nothing extracted: a partial reading is never stored as a
+draft that looks complete.
 """
 
 from __future__ import annotations
 
+import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +31,7 @@ from ..core.errors import AppError, ErrorCode
 from ..core.security import Principal, ensure_exam_manager
 from ..db.models import ExamBlueprintVersion
 from ..db.repositories import MarkSchemeRepository
+from ..db.session import get_session_factory
 from ..prompts.registry import PromptRegistry
 from ..providers.base import LLMInput
 from ..providers.json import parse_json_text
@@ -27,17 +39,33 @@ from ..schemas.blueprint import BlueprintStructure
 from ..services.exams import BlueprintService
 from ..services.provider_calls import ProviderCallResult, ProviderCallService
 from ..storage.base import Storage
-from .service import DocumentService, pages_without_text_beyond
-
-#: How many scheme pages are sent as images.  A 21-page scanned scheme is
-#: comfortably inside this, and the provider accepts far more image input.
-MAX_IMAGE_PAGES = 24
+from .batch_runner import (
+    BatchExecution,
+    BatchOutcome,
+    extraction_limiter,
+    run_batch_plan,
+)
+from .batches import (
+    BATCH_MAX_PAGES,
+    PagePlan,
+    PagePlanError,
+    PlannedBatch,
+    SourcePage,
+    batch_prompt_preamble,
+    plan_page_batches,
+)
+from .merging import merge_blueprints
+from .service import DocumentService
 
 
 @dataclass(frozen=True, slots=True)
 class ExtractionResult:
     blueprint: ExamBlueprintVersion
     provider: ProviderCallResult
+    #: One record per batch, in page order.  Empty only for a caller that never
+    #: ran a request (no such production path).
+    batches: tuple[BatchOutcome, ...] = ()
+    plan: PagePlan | None = None
 
 
 def blueprint_response_schema() -> dict[str, Any]:
@@ -91,6 +119,10 @@ def _repair_total(payload: dict[str, Any]) -> dict[str, Any]:
     that number would reject usable extractions; deriving it keeps the strict
     schema check intact and records what the model declared, so a reviewer can
     see the correction on the draft.
+
+    A batched extraction computes the total from the *merged* questions before
+    this runs, so the number here is already the merge's, not a batch's partial
+    sum.
     """
     questions = payload.get("questions")
     if not isinstance(questions, list):
@@ -123,12 +155,18 @@ class BlueprintExtractionService:
         storage: Storage,
         registry: PromptRegistry,
         provider_calls: ProviderCallService,
+        *,
+        session_factory: Any | None = None,
     ) -> None:
         self.session = session
         self.settings = settings
         self.storage = storage
         self.registry = registry
         self.provider_calls = provider_calls
+        # Every batch runs in its own worker thread with its own session: a
+        # SQLAlchemy session is not shareable between threads.  The factory is
+        # injectable so a test can supply a session bound to its own engine.
+        self.session_factory = session_factory or get_session_factory(settings)
         self.schemes = MarkSchemeRepository(session)
         self.documents = DocumentService(session, settings, storage)
 
@@ -161,60 +199,31 @@ class BlueprintExtractionService:
                 "The mark-scheme document is not processed and available for extraction.",
             )
         images = self.documents.page_images(principal.tenant_id, document.id)
-        unreadable = pages_without_text_beyond(images, MAX_IMAGE_PAGES)
-        if unreadable:
+        plan = self._plan(images)
+        outcomes = self._read(
+            plan,
+            tenant_id=principal.tenant_id,
+            prompt_version=prompt_version,
+        )
+        failed = [outcome for outcome in outcomes if not outcome.succeeded]
+        if failed:
+            raise self._batch_refusal(plan, outcomes, failed)
+        merge = merge_blueprints(
+            [(outcome.batch, outcome.payload) for outcome in outcomes if outcome.payload]
+        )
+        if not merge.ok:
             raise AppError(
-                ErrorCode.DOCUMENT_REJECTED,
-                "This scheme has more pages than extraction reads as images "
-                f"({MAX_IMAGE_PAGES}), and page(s) "
-                f"{', '.join(str(page) for page in unreadable[:10])} carry no "
-                "text layer, so their questions would be missing from the "
-                "structure. Nothing was extracted; split the scheme so every "
-                "page is within the limit and extract again.",
+                ErrorCode.EXTRACTION_INVALID,
+                "The extraction batches do not agree on one structure, so nothing "
+                "was stored. " + "; ".join(merge.conflicts[:4]) + ".",
                 details={
-                    "max_image_pages": MAX_IMAGE_PAGES,
-                    "pages_without_text": unreadable,
+                    "plan": plan.describe(),
+                    "merge": merge.describe(),
+                    "batches": [outcome.describe() for outcome in outcomes],
                 },
             )
-        inputs: list[LLMInput] = []
-        for index, (page, image) in enumerate(images):
-            # A scanned scheme has no text layer, so a page sent as text alone is
-            # invisible to the model.  Every page therefore goes in as an image
-            # up to the cap; a scheme longer than the cap is still extraction
-            # input for its later pages, but those pages are stated as text.
-            if index < MAX_IMAGE_PAGES:
-                inputs.append(LLMInput.text_part(f"\n--- page {page.page_index} ---\n"))
-                inputs.append(LLMInput.image_part(image, "image/png"))
-            else:
-                inputs.append(
-                    LLMInput.text_part(
-                        f"\n--- page {page.page_index} (text only) ---\n{page.text_excerpt or ''}"
-                    )
-                )
-        result = self.provider_calls.call(
-            tenant_id=principal.tenant_id,
-            purpose="BLUEPRINT_EXTRACTION",
-            prompt_id="blueprint_extraction",
-            inputs=tuple(inputs),
-            prompt_version=prompt_version,
-            response_schema=blueprint_response_schema(),
-            max_output_tokens=16384,
-        )
-        try:
-            payload = parse_json_text(result.response.text)
-        except ValueError as error:
-            raise AppError(
-                ErrorCode.EXTRACTION_INVALID,
-                "The model's blueprint extraction was not valid JSON.",
-                details={"usage_id": str(result.usage_id)},
-            ) from error
-        if not isinstance(payload, dict):
-            raise AppError(
-                ErrorCode.EXTRACTION_INVALID,
-                "The model's blueprint extraction was not a JSON object.",
-                details={"usage_id": str(result.usage_id)},
-            )
-        payload = _repair_total(payload)
+        payload = _repair_total(merge.payload)
+        provider = outcomes[0].provider
         try:
             structure = BlueprintStructure.model_validate(payload)
         except ValidationError as error:
@@ -224,8 +233,13 @@ class BlueprintExtractionService:
             ]
             raise AppError(
                 ErrorCode.EXTRACTION_INVALID,
-                "The extracted blueprint did not satisfy the canonical structure.",
-                details={"usage_id": str(result.usage_id), "problems": problems},
+                "The merged blueprint did not satisfy the canonical structure.",
+                details={
+                    "usage_ids": [str(outcome.provider.usage_id) for outcome in outcomes],
+                    "problems": problems,
+                    "plan": plan.describe(),
+                    "merge": merge.describe(),
+                },
             ) from error
 
         blueprint = BlueprintService(self.session).create_extracted_draft(
@@ -234,12 +248,167 @@ class BlueprintExtractionService:
             structure,
             source_document_id=document.id,
             extraction_metadata={
-                "provider": result.response.model,
-                "prompt_id": result.prompt.prompt_id,
-                "prompt_version": result.prompt.version,
-                "prompt_hash": result.prompt.content_hash,
-                "usage_id": str(result.usage_id),
-                "cost_usd": str(result.cost_usd) if result.cost_usd is not None else None,
+                "provider": provider.response.model,
+                "prompt_id": provider.prompt.prompt_id,
+                "prompt_version": provider.prompt.version,
+                "prompt_hash": provider.prompt.content_hash,
+                "prompt_versions": sorted(
+                    {
+                        outcome.provider.prompt.version
+                        for outcome in outcomes
+                        if outcome.provider is not None
+                    }
+                ),
+                "usage_id": str(provider.usage_id),
+                "usage_ids": [str(outcome.provider.usage_id) for outcome in outcomes],
+                "cost_usd": str(provider.cost_usd)
+                if provider.cost_usd is not None
+                else None,
+                "plan": plan.describe(),
+                "merge": merge.describe(),
+                "batches": [outcome.describe() for outcome in outcomes],
             },
         )
-        return ExtractionResult(blueprint=blueprint, provider=result)
+        return ExtractionResult(
+            blueprint=blueprint,
+            provider=provider,
+            batches=tuple(outcomes),
+            plan=plan,
+        )
+
+    # -- page planning and batch execution -------------------------------
+    def _plan(self, images: Sequence[tuple[Any, bytes]]) -> PagePlan:
+        """The document's own pages, split into requests, before any is sent."""
+
+        try:
+            return plan_page_batches(
+                [
+                    SourcePage(
+                        page_index=int(page.page_index),
+                        text_excerpt=page.text_excerpt,
+                        image=image,
+                    )
+                    for page, image in images
+                ],
+                image_budget_bytes=self.settings.extraction.image_budget_bytes,
+            )
+        except PagePlanError as error:
+            raise AppError(
+                ErrorCode.DOCUMENT_REJECTED,
+                "This scheme cannot be split into complete extraction batches, so "
+                f"nothing was extracted: {error}",
+                details={"max_pages_per_batch": BATCH_MAX_PAGES},
+            ) from error
+
+    def _batch_inputs(self, plan: PagePlan, batch: PlannedBatch) -> list[LLMInput]:
+        """One request's inputs: its pages, as the fitted images it will send."""
+
+        inputs: list[LLMInput] = [
+            LLMInput.text_part(batch_prompt_preamble(plan, batch))
+        ]
+        for offset, page in enumerate(batch.pages):
+            inputs.append(LLMInput.text_part(f"\n--- page {page.page_index} ---\n"))
+            inputs.append(
+                LLMInput.image_part(batch.fitted.images[offset], batch.fitted.mime)
+            )
+        return inputs
+
+    def _read(
+        self,
+        plan: PagePlan,
+        *,
+        tenant_id: uuid.UUID,
+        prompt_version: int | None,
+    ) -> list[BatchOutcome]:
+        """Send every batch, at most the configured number at a time.
+
+        Each thread leases its own credential through the unchanged provider-call
+        path, so one key's budget, health and cooldown stay its own.  The lock
+        passed to each service serialises the read-and-reserve step, which is the
+        window in which two threads could otherwise spend the same remaining
+        allowance.
+        """
+
+        settings = self.settings
+        provider = self.provider_calls.provider
+        registry = self.registry
+        acquire_lock = threading.Lock()
+
+        def execute(batch: PlannedBatch) -> BatchExecution:
+            inputs = self._batch_inputs(plan, batch)
+            with self.session_factory() as session:
+                calls = ProviderCallService(
+                    session,
+                    settings,
+                    provider,
+                    registry,
+                    acquire_lock=acquire_lock,
+                )
+                result = calls.call(
+                    tenant_id=tenant_id,
+                    purpose="BLUEPRINT_EXTRACTION",
+                    prompt_id="blueprint_extraction",
+                    inputs=tuple(inputs),
+                    prompt_version=prompt_version,
+                    response_schema=blueprint_response_schema(),
+                    max_output_tokens=16384,
+                )
+            return BatchExecution(payload=_payload(result), provider=result)
+
+        return run_batch_plan(
+            plan,
+            execute=execute,
+            concurrency=settings.extraction.max_parallel_batches,
+            max_attempts=settings.extraction.batch_max_attempts,
+            limiter=extraction_limiter(settings.extraction.max_parallel_extractions),
+        )
+
+    @staticmethod
+    def _batch_refusal(
+        plan: PagePlan, outcomes: list[BatchOutcome], failed: list[BatchOutcome]
+    ) -> AppError:
+        """A refusal that says which pages were not read, and nothing was stored."""
+
+        provider_only = all(
+            outcome.error_code
+            in {ErrorCode.PROVIDER_UNAVAILABLE.value, ErrorCode.SERVICE_NOT_READY.value}
+            for outcome in failed
+        )
+        named = "; ".join(
+            f"batch {outcome.batch.number} ({outcome.batch.page_label}): "
+            f"{outcome.error_message or outcome.error_code or 'failed'}"
+            for outcome in failed[:4]
+        )
+        return AppError(
+            ErrorCode.PROVIDER_UNAVAILABLE if provider_only else ErrorCode.EXTRACTION_INVALID,
+            f"Nothing was extracted: {len(failed)} of {len(outcomes)} extraction "
+            f"batch(es) did not complete, so this scheme has no complete reading. {named}."
+            + (
+                " The provider was unavailable; extract again to retry the "
+                "unfinished batches."
+                if provider_only
+                else " Review the named pages and extract again."
+            ),
+            details={
+                "plan": plan.describe(),
+                "batches": [outcome.describe() for outcome in outcomes],
+            },
+        )
+
+
+def _payload(result: ProviderCallResult) -> dict[str, Any]:
+    try:
+        payload = parse_json_text(result.response.text)
+    except ValueError as error:
+        raise AppError(
+            ErrorCode.EXTRACTION_INVALID,
+            "A batch of the blueprint extraction was not valid JSON.",
+            details={"usage_id": str(result.usage_id)},
+        ) from error
+    if not isinstance(payload, dict):
+        raise AppError(
+            ErrorCode.EXTRACTION_INVALID,
+            "A batch of the blueprint extraction was not a JSON object.",
+            details={"usage_id": str(result.usage_id)},
+        )
+    return payload

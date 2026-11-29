@@ -195,23 +195,54 @@ class ProviderCallSummary(BaseModel):
     latency_ms: int | None
 
 
+class ExtractionBatchRead(BaseModel):
+    """One batch request of a long scheme, as the review screen shows it.
+
+    This is additive to the extraction response: a client that only reads the
+    single ``provider`` summary keeps working, and the batches say how a scheme
+    longer than one request was actually read.  No key is ever included — the
+    pool is named by its identifier only.
+    """
+
+    number: int
+    pages: list[int]
+    image_only_pages: list[int] = Field(default_factory=list)
+    state: str
+    attempts: int
+    duration_ms: int
+    started_at: str | None = None
+    finished_at: str | None = None
+    model: str | None = None
+    pool_id: str | None = None
+    request_id: str | None = None
+    usage_id: UUID | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    prompt_version: int | None = None
+    error_code: str | None = None
+    error: str | None = None
+
+
 class SchemeCriteriaExtractionRead(BaseModel):
     """A stored transcription and the coverage that let it be stored.
 
     ``coverage`` is the plain-language report: questions, marks per question and
     the total, so a reviewer can see the transcription reconciles with the
-    approved paper without re-adding the marks by hand.
+    approved paper without re-adding the marks by hand.  ``batches`` is the
+    per-request record of how a scheme longer than one request was read.
     """
 
     version: SchemeVersionRead
     criteria: list[SchemeCriterionRead]
     coverage: dict[str, Any]
     provider: ProviderCallSummary
+    batches: list[ExtractionBatchRead] = Field(default_factory=list)
 
 
 class BlueprintExtractionRead(BaseModel):
     blueprint: BlueprintRead
     provider: ProviderCallSummary
+    batches: list[ExtractionBatchRead] = Field(default_factory=list)
 
 
 class BlueprintOverrideOperation(BaseModel):
