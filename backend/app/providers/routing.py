@@ -209,13 +209,9 @@ def decide(
         FailureKind.TRUNCATED,
         FailureKind.RESPONSE_INVALID,
     ):
-        # A 5xx is the model being overloaded for every key at once, so asking it
-        # again delays a model that may answer: when the route has somewhere to
-        # go, it goes.  A broken connection or an unusable body says nothing
-        # about the model itself, so it gets one retry before the route moves on.
-        prefer_advance = kind is FailureKind.PROVIDER_SERVER and next_model_available
+        # One retry, whatever the model's own attempt budget says.
         transient_budget = min(attempts_allowed, 1 + MAX_TRANSIENT_RETRIES)
-        if not prefer_advance and attempt_index + 1 < transient_budget:
+        if attempt_index + 1 < transient_budget:
             return RoutingAction.RETRY_SAME_MODEL
         return RoutingAction.NEXT_MODEL if next_model_available else RoutingAction.STOP
 

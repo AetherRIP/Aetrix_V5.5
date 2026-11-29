@@ -779,7 +779,6 @@ class ProviderCallService:
         attempted: list[str],
         last: str | None,
         marking: bool = False,
-        unreached: list[str] | None = None,
     ) -> AppError:
         if marking:
             described = ", ".join(
@@ -787,14 +786,7 @@ class ProviderCallService:
             ) or "no model was reached"
             message = (
                 "No model on the marking route returned a usable response. "
-                f"Attempted, in order: {described}. "
-                + (
-                    "Not reached, because this operation's request ceiling was "
-                    f"spent: {', '.join(unreached)}. "
-                    if unreached
-                    else ""
-                )
-                + "Nothing was marked: no award "
+                f"Attempted, in order: {described}. Nothing was marked: no award "
                 "was invented and the job stays reviewable and resumable. The "
                 f"route is {', '.join(MARKING_MODELS)}. A reply that the engine's "
                 "evidence or mathematical checks reject is never re-asked of "
@@ -815,10 +807,6 @@ class ProviderCallService:
                     model: marking_group(model) for model in attempted
                 },
                 "last_failure": last,
-                "unreached": list(unreached or []),
-                "max_requests_per_operation": (
-                    self.settings.provider.max_requests_per_operation
-                ),
                 "marking_route": list(MARKING_MODELS),
                 "production_marking_model": PRODUCTION_MARKING_MODEL,
             },
@@ -897,16 +885,9 @@ class ProviderCallService:
                 )
         # The one number a chain cannot multiply: real requests per operation.
         budget = max(1, int(self.settings.provider.max_requests_per_operation))
-        #: One transient retry for the whole operation, not one per model: the
-        #: models behind a flapping one are the reason the route exists.
-        retry_allowance = max(0, int(self.settings.provider.transient_retries))
-        transient_retries_used = 0
         requests_sent = 0
         attempted: list[str] = []
         blocked: list[str] = []
-        #: Models never reached because the operation's ceiling was spent.  Kept
-        #: apart from ``attempted``: no request was sent for them.
-        unreached: list[str] = []
         last_failure: str | None = None
         uncredentialed: list[str] = []
 
@@ -923,13 +904,7 @@ class ProviderCallService:
                 blocked.append(model)
                 last_failure = f"circuit_open:{model}"
                 continue
-            if requests_sent >= budget:
-                # The ceiling is spent before this model had its first
-                # opportunity.  The models from here on are recorded as
-                # unreached: calling them attempted would overstate the route
-                # that actually ran.
-                unreached.extend(item.model for item in chain[position:])
-                break
+            attempted.append(model)
 
             for attempt in range(attempts_allowed):
                 if requests_sent >= budget:
@@ -976,9 +951,6 @@ class ProviderCallService:
                     # level is what the adapter sends for it.
                     thinking_level=entry.thinking_level,
                 )
-                if model not in attempted:
-                    # Only a model a request is actually sent for is attempted.
-                    attempted.append(model)
                 requests_sent += 1
                 try:
                     response = self.provider.generate(request, lease.api_key)
@@ -1089,23 +1061,6 @@ class ProviderCallService:
                             error.provider_message
                         ),
                     )
-                    if action is RoutingAction.RETRY_SAME_MODEL:
-                        # A model's retry must never starve the models behind
-                        # it.  It is spent only if the requests it takes do not
-                        # exceed what the remaining models still need, and only
-                        # once per operation.  The decision recorded is the one
-                        # the loop will actually take, not one it cannot afford.
-                        remaining_models = len(chain) - position - 1
-                        affordable = requests_sent + 1 + remaining_models <= budget
-                        if (
-                            transient_retries_used >= retry_allowance
-                            or not affordable
-                        ):
-                            action = (
-                                RoutingAction.NEXT_MODEL
-                                if next_model_available
-                                else RoutingAction.STOP
-                            )
                     self._record(
                         tenant_id=tenant_id,
                         lease=lease,
@@ -1136,7 +1091,6 @@ class ProviderCallService:
                     if action is RoutingAction.RETRY_SAME_MODEL:
                         if requests_sent >= budget:
                             break
-                        transient_retries_used += 1
                         # Exponential backoff with jitter, honouring a
                         # ``Retry-After`` the provider sent.  Returning is
                         # decided once, here: there is no second retry loop.
@@ -1171,7 +1125,6 @@ class ProviderCallService:
                             attempted=attempted,
                             last=last_failure,
                             marking=model is not None,
-                            unreached=unreached,
                         ) from error
                     refused = kind in (
                         FailureKind.AUTHENTICATION,
@@ -1326,5 +1279,4 @@ class ProviderCallService:
             attempted=[*uncredentialed, *(m for m in attempted if m not in uncredentialed)],
             last=last_failure,
             marking=model is not None,
-            unreached=unreached,
         )

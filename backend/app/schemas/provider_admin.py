@@ -322,10 +322,6 @@ class FleetOverviewRead(BaseModel):
     #: Which primary would take a new paper, and why.  ``None`` when the
     #: scheduler report could not be produced, never an invented choice.
     model_scheduler: dict[str, Any] | None = None
-    #: The effective request ceiling of one correction operation, and whether it
-    #: can still run every model on the route.  ``degraded`` is never inferred by
-    #: the reader: the server states it.
-    request_policy: dict[str, Any] | None = None
     model_note: str | None = None
 
 

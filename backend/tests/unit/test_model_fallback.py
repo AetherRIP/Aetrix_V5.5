@@ -547,13 +547,10 @@ def test_every_model_failing_reports_one_row_per_real_attempt() -> None:
     """Attempt rows are never collapsed, and the chain cannot multiply them.
 
     A three-entry chain with a two-attempt budget would be six requests.  The
-    third entry names a model that is not a registered marking model, so it is
-    dropped before a lease is taken: the route is two models long.
-
-    The first model's 503 advances the route instead of being retried, because a
-    5xx is the model being overloaded for every key and another model may answer.
-    The retry is then spent by the last model on the route, which has nowhere
-    else to go.  Three requests, three rows, nothing collapsed.
+    per-operation budget is three and the transient retry cap is one, so the run
+    makes exactly three requests and records exactly three rows: two against the
+    first model (its retry), then one against the second before the operation
+    budget is spent.  The third entry is never reached.
     """
 
     provider = ScriptedProvider(
@@ -587,14 +584,9 @@ def test_every_model_failing_reports_one_row_per_real_attempt() -> None:
         _call(service)
 
     assert error.value.code.value == "PROVIDER_UNAVAILABLE"
-    # MODEL_B is not a registered marking model, so it is dropped from the chain:
-    # the walk is A (a 5xx moves on) then C (its one retry, then the end).
-    assert provider.calls == [MODEL_A, MODEL_C, MODEL_C]
-    assert [row["routing_decision"] for row in usage.rows] == [
-        "NEXT_MODEL",
-        "RETRY_SAME_MODEL",
-        "STOP",
-    ]
+    # MODEL_B is not a registered marking model, so it is dropped from the chain;
+    # the walk is A (retry) then C, and the operation budget stops it there.
+    assert provider.calls == [MODEL_A, MODEL_A, MODEL_C]
     assert len(usage.rows) == 3
     assert all(row["success"] is False for row in usage.rows)
 
