@@ -427,10 +427,12 @@ function capacityNote(projects: ProjectRow[] | null): string {
 }
 
 /**
- * The four-model architecture is two groups, never one interchangeable list:
+ * The five-model architecture is two groups, never one interchangeable list:
  * three primary correction models (any one of them can mark a paper, and a paper
- * is still marked by exactly one) and the independent verification model, which
- * checks evidence and reads pages blind. The checker is not a marking fallback.
+ * is still marked by exactly one), then the two Lite models as the last resort of
+ * the same route. The same two Lite models are the independent evidence checker
+ * and the blind page reader, so a secondary that marked a paper is not an
+ * independent reading of it.
  */
 function ModelGroup({
   kicker,
@@ -489,7 +491,7 @@ function RegistryModelCard({
           <dd>
             {candidate
               ? candidate.healthy_credentials > 0
-                ? `${count(candidate.healthy_credentials)} registered credential(s)`
+                ? `${count(candidate.healthy_credentials)} eligible pool(s) · provider availability UNKNOWN`
                 : 'no healthy credential'
               : 'not reported by this engine'}
           </dd>
@@ -501,8 +503,14 @@ function RegistryModelCard({
         <div>
           <dt>Credential access</dt>
           <dd>
-            {candidate ? `${count(candidate.healthy_credentials)} pool(s) can serve it` : '—'}
+            {candidate
+              ? `${count(candidate.healthy_credentials)} pool(s) registered for it — configured eligibility, not a verified capability`
+              : '—'}
           </dd>
+        </div>
+        <div>
+          <dt>Verified by a real request</dt>
+          <dd>UNKNOWN — the fleet screen does not claim a model answered until the ledger records it</dd>
         </div>
         <div>
           <dt>Usage</dt>

@@ -79,11 +79,13 @@ const KEY_C = {
 }
 
 const PRIMARY = [
-  { model_id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', role: 'primary', priority: 1 },
-  { model_id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash', role: 'primary', priority: 2 },
-  { model_id: 'gemini-3.6-flash', display_name: 'Gemini 3.6 Flash', role: 'primary', priority: 3 },
+  { model_id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', role: 'primary', priority: 1, marking_priority: 1 },
+  { model_id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash', role: 'primary', priority: 2, marking_priority: 2 },
+  { model_id: 'gemini-3.6-flash', display_name: 'Gemini 3.6 Flash', role: 'primary', priority: 3, marking_priority: 3 },
 ].map((model) => ({
   ...model,
+  marking_group: 'PRIMARY',
+  can_mark: true,
   stability: 'stable',
   context_limit: 1048576,
   max_output: 65536,
@@ -91,6 +93,7 @@ const PRIMARY = [
   image_input: true,
   structured_outputs: true,
   thinking: true,
+  thinking_levels: ['low', 'medium', 'high'],
   free_tier: true,
   free_tier_used_for_product_improvement: true,
   retirement_date: null,
@@ -99,25 +102,33 @@ const PRIMARY = [
   notes: '',
 }))
 
-const CHECKER = {
-  model_id: 'gemini-3.5-flash-lite',
-  display_name: 'Gemini 3.5 Flash-Lite',
-  role: 'evidence_checker',
-  priority: 4,
+// The two Lite models are the last resort of the marking route.  They are the
+// same models the evidence check and the blind reading use, which is why a
+// secondary that marked a paper is not an independent reading of it.
+const SECONDARY = [
+  { model_id: 'gemini-3.5-flash-lite', display_name: 'Gemini 3.5 Flash-Lite', role: 'evidence_checker', priority: 1, marking_priority: 1 },
+  { model_id: 'gemini-3.1-flash-lite', display_name: 'Gemini 3.1 Flash-Lite', role: 'transcription_checker', priority: 1, marking_priority: 2 },
+].map((model) => ({
+  ...model,
+  marking_group: 'SECONDARY',
+  can_mark: true,
   stability: 'stable',
   context_limit: 1048576,
   max_output: 65536,
   pdf_input: true,
   image_input: true,
   structured_outputs: true,
-  thinking: false,
+  thinking: true,
+  thinking_levels: ['low', 'medium', 'high'],
   free_tier: true,
   free_tier_used_for_product_improvement: true,
   retirement_date: null,
   source_url: 'https://ai.google.dev/gemini-api/docs/models',
   verified_on: '2026-11-25',
   notes: '',
-}
+}))
+
+const CHECKER = SECONDARY[0]
 
 const OVERVIEW = {
   keys_total: 3,
@@ -168,15 +179,17 @@ const OVERVIEW = {
   model_registry: {
     verified_on: '2026-11-25',
     primary_models: PRIMARY,
+    secondary_models: SECONDARY,
     checker_models: [CHECKER],
+    marking_route: [...PRIMARY, ...SECONDARY].map((model) => model.model_id),
     marking_excluded: [],
     retiring: [],
     sources: {},
   },
   model_scheduler: {
-    enabled: false,
-    would_choose: 'gemini-3.6-flash',
-    reason: 'The scheduler is off; every paper uses the configured marking model.',
+    enabled: true,
+    would_choose: 'gemini-4-hydrogen',
+    reason: 'gemini-4-hydrogen chosen with 0 paper(s) in flight.',
     candidates: [],
   },
 }
@@ -190,11 +203,14 @@ const MODELS = {
   selections: { primary: 'gemini-3.6-flash', review: 'gemini-3.5-flash-lite', lightweight: 'gemini-3.1-flash-lite' },
   selection_sources: { primary: 'database', review: 'settings', lightweight: 'settings' },
   marking_policy: {
-    marking_model: 'gemini-3.6-flash',
-    disabled_models: ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'],
-    primary_chain: ['gemini-3.6-flash'],
+    marking_model: 'gemini-4-hydrogen',
+    assignable_models: PRIMARY.map((model) => model.model_id),
+    primary_models: PRIMARY.map((model) => model.model_id),
+    secondary_models: SECONDARY.map((model) => model.model_id),
+    primary_chain: [...PRIMARY, ...SECONDARY].map((model) => model.model_id),
+    route: [...PRIMARY, ...SECONDARY].map((model) => model.model_id),
     enforced: true,
-    note: 'Only the configured marking model may mark a paper.',
+    note: 'A paper is assigned to one primary; the secondaries are the last resort.',
   },
   note: 'Discovery is cached per project and key.',
 }
@@ -331,7 +347,7 @@ test.describe('gemini fleet pools and model architecture', () => {
     await expect(other.getByText('fingerprint-aaaa1111')).toHaveCount(0)
   })
 
-  test('primary models 1-3 and the independent checker are separate groups', async ({ page }) => {
+  test('the three primaries and the two secondaries are separate groups', async ({ page }) => {
     await open(page)
 
     const primary = page.getByRole('region', { name: 'Primary correction models' })
@@ -339,11 +355,22 @@ test.describe('gemini fleet pools and model architecture', () => {
     await expect(primary.getByText('gemini-3.8-flash')).toBeVisible()
     await expect(primary.getByText('gemini-3.6-flash')).toBeVisible()
 
-    const checker = page.getByRole('region', { name: 'Independent verification model' })
-    await expect(checker.getByText('gemini-3.5-flash-lite')).toBeVisible()
+    const secondary = page.getByRole('region', { name: 'Secondary fallback models' })
+    await expect(secondary.getByText('gemini-3.5-flash-lite')).toBeVisible()
+    await expect(secondary.getByText('gemini-3.1-flash-lite')).toBeVisible()
 
-    // The checker must not be presented inside the primary group.
+    // A secondary is a last resort, never presented as a primary assignment.
     await expect(primary.getByText('gemini-3.5-flash-lite')).toHaveCount(0)
+    await expect(primary.getByText('gemini-3.1-flash-lite')).toHaveCount(0)
+    await expect(secondary.getByText('never an assignment')).toBeVisible()
+  })
+
+  test('configured eligibility is not presented as verified provider availability', async ({ page }) => {
+    await open(page)
+
+    const primary = page.getByRole('region', { name: 'Primary correction models' })
+    await expect(primary.getByText('configured eligibility, not a verified capability')).toBeVisible()
+    await expect(primary.getByText(/provider availability UNKNOWN/).first()).toBeVisible()
   })
 
   test('the header and KPI cards report pools and projects, not a combined Google quota', async ({ page }) => {

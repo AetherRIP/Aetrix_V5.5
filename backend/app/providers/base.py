@@ -45,6 +45,12 @@ class LLMRequest:
     #: the model's configuration: retrying without the block is a compatibility
     #: setting, not a discovery that has to be paid for on every process start.
     omit_thinking_config: bool = False
+    #: The documented thinking depth for a model that takes a *level* instead of
+    #: a budget (``low``/``medium``/``high``/``xhigh``).  Gemini 4 Hydrogen
+    #: answers HTTP 400 to ``thinkingBudget`` and to ``MINIMAL``, so it must be
+    #: sent ``thinkingLevel`` or nothing at all.  ``None`` keeps the deployment's
+    #: budget-shaped default for the models that accept one.
+    thinking_level: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

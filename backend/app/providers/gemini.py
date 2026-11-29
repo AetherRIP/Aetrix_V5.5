@@ -85,17 +85,23 @@ class GeminiProvider:
             "temperature": request.temperature,
             "maxOutputTokens": request.max_output_tokens,
         }
-        if (
-            include_thinking
-            and not request.omit_thinking_config
-            and self.thinking_budget is not None
-        ):
-            # Gemini 3 bills thinking against maxOutputTokens. Without this a
-            # small probe can spend its entire budget reasoning and return no
-            # content at all, which is a request-shape problem, not a bad key.
-            generation["thinkingConfig"] = {
-                "thinkingBudget": self.thinking_budget,
-            }
+        if include_thinking and not request.omit_thinking_config:
+            if request.thinking_level:
+                # Gemini 4 Hydrogen takes a thinking *level* and rejects
+                # ``thinkingBudget`` (and ``thinking_level="MINIMAL"``) with an
+                # HTTP 400 that names no field.  Sending the documented control
+                # is what makes the request valid for the model instead of
+                # relying on the 400 retry below to strip it.
+                generation["thinkingConfig"] = {
+                    "thinkingLevel": request.thinking_level.upper(),
+                }
+            elif self.thinking_budget is not None:
+                # Gemini 3 bills thinking against maxOutputTokens. Without this a
+                # small probe can spend its entire budget reasoning and return no
+                # content at all, which is a request-shape problem, not a bad key.
+                generation["thinkingConfig"] = {
+                    "thinkingBudget": self.thinking_budget,
+                }
         if request.response_schema is not None:
             generation["responseMimeType"] = "application/json"
             # Gemini 3 uses JSON Schema here.  responseSchema is the older

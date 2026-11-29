@@ -147,6 +147,73 @@ def test_gemini_still_fails_when_the_request_is_invalid_without_thinking() -> No
     assert len(calls) == 2
 
 
+def test_hydrogen_is_sent_a_thinking_level_not_a_budget() -> None:
+    """Gemini 4 Hydrogen answers 400 to ``thinkingBudget`` and to ``MINIMAL``.
+
+    The documented control is ``thinkingLevel``, so a marking request for
+    Hydrogen must carry the configured level and no budget at all.  This is the
+    difference between a model that can answer and one that can only fall back.
+    """
+
+    import json
+
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=_ok_body())
+
+    response = _provider(handler).generate(
+        LLMRequest(
+            model="gemini-4-hydrogen",
+            prompt="Reply OK",
+            thinking_level="high",
+        ),
+        SecretStr("key"),
+    )
+
+    assert response.text == "OK"
+    assert len(seen) == 1
+    config = seen[0]["generationConfig"]  # type: ignore[index]
+    assert config["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert "thinkingBudget" not in config["thinkingConfig"]
+
+
+def test_a_thinking_level_request_is_not_silently_stripped() -> None:
+    """A 400 must not be answered by dropping the documented level.
+
+    The adapter's retry exists for models that refuse ``thinkingConfig``
+    outright.  Hydrogen accepts the block; a 400 in that case is a real request
+    problem and must be reported, not retried into an unconfigured depth.
+    """
+
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "message": "Request contains an invalid argument.",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+        )
+
+    with pytest.raises(ProviderRequestError):
+        _provider(handler).generate(
+            LLMRequest(
+                model="gemini-4-hydrogen", prompt="x", thinking_level="high"
+            ),
+            SecretStr("key"),
+        )
+    # One retry without the block still happens: it is the only way to tell a
+    # model that refuses thinkingConfig from a malformed request.
+    assert len(calls) == 2
+
+
 def test_gemini_requests_json_schema_and_ignores_thought_parts() -> None:
     captured: dict[str, object] = {}
 

@@ -136,6 +136,86 @@ def test_no_eligible_model_refuses_instead_of_substituting(monkeypatch, settings
     assert len(error.value.considered) == 3
 
 
+def test_successive_papers_reach_all_three_primaries(monkeypatch, settings):
+    """A day of sequential papers must not stay pinned to Hydrogen.
+
+    Each assignment spends one request of the chosen model's declared budget, so
+    the next choice prefers the model with more allowance left.  Over three
+    papers every eligible primary must receive work; none may be a decoration.
+    """
+
+    healthy = {
+        "gemini-4-hydrogen": 15,
+        "gemini-3.8-flash": 15,
+        "gemini-3.6-flash": 15,
+    }
+    usage: dict[str, tuple[int, int, float | None]] = {}
+    chosen: list[str] = []
+    for _ in range(3):
+        _ledger(monkeypatch, healthy=healthy, usage=dict(usage))
+        model = model_scheduler.choose(None, settings).model_id
+        chosen.append(model)
+        requests_today = usage.get(model, (0, 0, None))[0]
+        usage[model] = (requests_today + 1, 0, 900.0)
+
+    assert chosen == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+
+
+def test_a_secondary_model_is_never_an_assignment(monkeypatch, settings):
+    """The Lite models are the last resort of the route, not an assignment."""
+
+    healthy = {
+        "gemini-4-hydrogen": 15,
+        "gemini-3.8-flash": 15,
+        "gemini-3.6-flash": 15,
+        "gemini-3.5-flash-lite": 15,
+        "gemini-3.1-flash-lite": 15,
+    }
+    provider = settings.provider.model_copy(
+        update={
+            "primary_marking_models": [
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ]
+        }
+    )
+    widened = settings.model_copy(update={"provider": provider})
+    _ledger(monkeypatch, healthy=healthy)
+    assignment = model_scheduler.choose(None, widened)
+    assert assignment.model_id in (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    )
+    assert all(
+        candidate.model_id
+        not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+        for candidate in assignment.candidates
+    )
+
+
+def test_primary_assignment_is_on_by_default() -> None:
+    """The deployed default spreads papers; disabling it is the rollback path."""
+
+    assert get_settings().provider.scheduler_enabled is True
+
+
+def test_the_default_marking_route_declares_hydrogens_thinking_level() -> None:
+    """Hydrogen is sent the documented level, not a budget it rejects."""
+
+    chain = get_settings().provider.model_chains["primary"]
+    hydrogen = next(entry for entry in chain if entry.model == "gemini-4-hydrogen")
+    assert hydrogen.thinking_level == "high"
+    assert all(
+        entry.thinking_level is None
+        for entry in chain
+        if entry.model != "gemini-4-hydrogen"
+    )
+
+
 def test_the_choice_is_deterministic_for_the_same_ledger(monkeypatch, settings):
     _ledger(
         monkeypatch,

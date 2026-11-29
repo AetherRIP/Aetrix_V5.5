@@ -946,6 +946,10 @@ class ProviderCallService:
                     max_output_tokens=entry.max_output_tokens or max_output_tokens,
                     timeout_seconds=entry.timeout_seconds,
                     omit_thinking_config=entry.thinking_config_unsupported,
+                    # A model that takes a thinking level (Gemini 4 Hydrogen)
+                    # rejects ``thinkingBudget`` with a 400, so the configured
+                    # level is what the adapter sends for it.
+                    thinking_level=entry.thinking_level,
                 )
                 requests_sent += 1
                 try:

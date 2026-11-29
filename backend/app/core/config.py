@@ -39,6 +39,7 @@ from .model_permissions import (
     permission_problem,
     role_configuration_problem,
 )
+from .model_registry import get_model
 
 DEV_ENCRYPTION_KEY = "dev-only-not-for-production-rotate-me-0000000000="
 
@@ -303,6 +304,14 @@ class ModelChainEntry(BaseModel):
     timeout_seconds: float | None = Field(default=None, ge=5, le=900)
     max_output_tokens: int | None = Field(default=None, ge=256, le=65536)
     thinking_budget: int | None = Field(default=None, ge=0, le=65536)
+    #: The documented thinking depth for a model that takes a *level* rather than
+    #: a budget.  Gemini 4 Hydrogen is one: it rejects ``thinkingBudget`` and
+    #: ``MINIMAL`` with an HTTP 400 naming no field, and accepts only
+    #: ``low``/``medium``/``high``/``xhigh``.  ``None`` means the model takes the
+    #: deployment's budget-shaped default instead.
+    thinking_level: str | None = Field(
+        default=None, pattern="^(low|medium|high|xhigh)$"
+    )
     #: True for a model that answers 400 to ``thinkingConfig``.  Measured, not
     #: guessed: ``gemini-3.5-flash-lite`` does, and the request omits the block
     #: for it instead of spending a call to rediscover the same 400.
@@ -358,8 +367,10 @@ def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
 
     return {
         "primary": [
-            # Primary tier, in priority order.
-            ModelChainEntry(model="gemini-4-hydrogen"),
+            # Primary tier, in priority order.  Hydrogen takes a thinking level,
+            # not a budget: ``high`` is its documented default and the depth a
+            # marking request needs.
+            ModelChainEntry(model="gemini-4-hydrogen", thinking_level="high"),
             ModelChainEntry(model="gemini-3.8-flash", timeout_seconds=300.0),
             ModelChainEntry(model="gemini-3.6-flash", timeout_seconds=300.0),
             # Secondary tier: last resort, never an assignment.
@@ -417,14 +428,16 @@ class ProviderSettings(BaseModel):
     primary_marking_models: list[str] = Field(
         default_factory=lambda: list(PRIMARY_MARKING_MODELS)
     )
-    #: Whether the scheduler chooses among the eligible primaries.  Off by
-    #: default: the three-model pool is configured and tested, but spreading real
-    #: papers across it is a production activation that waits for the gates --
-    #: verified ids, capability and credential access, declared budgets, privacy
-    #: and a benchmark on reference-marked papers (see ``model_registry`` and the
-    #: mission's activation list).  With it off, ``model_primary`` is used for
-    #: every paper, which is both the previous behaviour and the rollback path.
-    scheduler_enabled: bool = False
+    #: Whether the scheduler chooses among the eligible primaries.  On by
+    #: default: the three primaries are registered, each has a declared Aetrix
+    #: budget, and a paper is assigned to exactly one of them by the load-aware
+    #: policy in ``app.services.model_scheduler`` (fewest papers in flight, then
+    #: most remaining budget, then recent reliability, then declared priority).
+    #: A model that is unavailable, unverified, exhausted, cooling down or
+    #: recently all-failing is excluded from assignment rather than used as a
+    #: surprise.  Setting this false is the rollback path and pins every paper to
+    #: ``model_primary``.
+    scheduler_enabled: bool = True
     #: The blind-transcription checker: reads the page without the criteria or
     #: the primary model's marks.  ``None`` disables that check.
     transcription_checker_model: str | None = "gemini-3.1-flash-lite"
@@ -683,6 +696,20 @@ class ProviderSettings(BaseModel):
                     "more than once. A marking operation visits each model at most "
                     "once."
                 )
+            # A thinking level is a documented per-model fact, not a free string:
+            # sending a level the model does not list is a 400 on every request.
+            for entry in entries:
+                if entry.thinking_level is None:
+                    continue
+                documented = get_model(entry.model)
+                levels = documented.thinking_levels if documented else ()
+                if entry.thinking_level not in levels:
+                    raise ValueError(
+                        f"model chain {role!r} asks for thinking level "
+                        f"{entry.thinking_level!r} on {entry.model!r}, which does "
+                        "not document it. Documented levels: "
+                        f"{', '.join(levels) or 'none'}."
+                    )
         return value
 
 

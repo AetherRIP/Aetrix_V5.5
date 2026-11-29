@@ -156,7 +156,7 @@ PRIMARY_MODELS: tuple[RegisteredModel, ...] = (
         image_input=True,
         structured_outputs=True,
         thinking=True,
-        thinking_levels=("low", "medium", "high"),
+        thinking_levels=("low", "medium", "high", "xhigh"),
         free_tier=True,
         free_tier_used_for_product_improvement=True,
         retirement_date=None,
@@ -164,8 +164,11 @@ PRIMARY_MODELS: tuple[RegisteredModel, ...] = (
         verified_on=_VERIFIED_ON,
         notes=(
             "Stable, released November 2026, no shutdown date announced. Unified "
-            "1M context; max output 65,536 default. Free tier is served but is "
-            "identified as used to improve Google's products."
+            "1M context; max output 65,536 default. Takes a thinking *level* "
+            "(LOW/MEDIUM/HIGH default/XHIGH): setting thinking_budget, or "
+            "thinking_level='MINIMAL', returns HTTP 400, and custom temperature, "
+            "top_p and top_k are ignored. Free tier is served but is identified "
+            "as used to improve Google's products."
         ),
     ),
     RegisteredModel(
