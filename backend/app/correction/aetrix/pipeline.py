@@ -413,6 +413,23 @@ def _content_hash(value: Any) -> str | None:
     return str(raw) if raw else None
 
 
+def _budget_description(
+    session: Session, budget_id: uuid.UUID | None
+) -> dict[str, Any] | None:
+    """The durable allowance this stage reserved against, as readers see it.
+
+    Module-level on purpose: the job detail is assembled by ``AetrixPipeline``
+    while the budget ids live on ``_MarkingRun``.  As a method of only one of
+    those classes, the other called an attribute that did not exist and every
+    run died at finalisation with ``AttributeError``.
+    """
+
+    if budget_id is None:
+        return None
+    row = session.get(operation_budget.CorrectionOperation, budget_id)
+    return operation_budget.describe(row) if row is not None else None
+
+
 def _paper_targets(
     leaves: list[tuple[str, int, str | None, str]],
     results: ResultRepository,
@@ -1661,17 +1678,6 @@ class _MarkingRun:
             if identity not in self.prompt_versions:
                 self.prompt_versions.append(identity)
         return call
-
-    @staticmethod
-    def _budget_description(
-        session: Session, budget_id: uuid.UUID | None
-    ) -> dict[str, Any] | None:
-        """The durable allowance this stage reserved against, as readers see it."""
-
-        if budget_id is None:
-            return None
-        row = session.get(operation_budget.CorrectionOperation, budget_id)
-        return operation_budget.describe(row) if row is not None else None
 
     # -- one question ----------------------------------------------------
     def _marking_model(self) -> str:
@@ -3375,11 +3381,11 @@ class AetrixPipeline(CorrectionPipeline):
             "verification_budget": {
                 **working.verification_manifest_detail,
                 "stopped": verification_budget_stop,
-                "operation": self._budget_description(
+                "operation": _budget_description(
                     session, working.verification_budget_id
                 ),
             },
-            "marking_budget": self._budget_description(
+            "marking_budget": _budget_description(
                 session, working.marking_budget_id
             ),
             "evidence_gate": evidence_gate,
