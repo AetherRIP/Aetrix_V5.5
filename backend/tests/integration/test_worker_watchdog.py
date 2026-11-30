@@ -10,11 +10,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from app.core.config import get_settings
-from app.db.models import CorrectionJob, JobEvent, QuestionResult
+from app.db.models import CorrectionJob, JobEvent, QuestionResult, ServiceHeartbeat
 from app.db.repositories import JobRepository
 from app.jobs.service import JobService
 from app.jobs.states import JobState
 from app.jobs.supervision import LoopSignal, assessment_from_session, read_loop_state
+from app.services.status import read_system_status
 from sqlalchemy import func, select
 
 
@@ -375,6 +376,52 @@ def test_the_watchdog_calls_a_long_live_job_slow_not_dead(
     assert verdict.status == "long_running"
     assert verdict.healthy
     assert verdict.processing == 1
+
+
+def test_a_fresh_heartbeat_with_a_dead_loop_is_reported_unhealthy(
+    db_session, paper, identity
+) -> None:
+    """The production incident, injected: process alive, marking loop gone.
+
+    A queued job plus a fresh heartbeat used to read as a healthy worker. Now
+    both the status contract and the queue verdict must refuse that claim, or the
+    same silent outage can happen again.
+    """
+
+    _job(
+        db_session,
+        paper,
+        identity,
+        key="dead-loop-0001",
+        state=JobState.CREATED,
+        created_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+    now = datetime.now(UTC)
+    db_session.add(
+        ServiceHeartbeat(name="worker", last_seen_at=now, detail={"pid": 1})
+    )
+    db_session.add(
+        ServiceHeartbeat(
+            name="worker-loop",
+            last_seen_at=now - timedelta(minutes=10),
+            detail={"polls": 4, "errors": 0, "current_job": None},
+        )
+    )
+    db_session.commit()
+
+    status = read_system_status(db_session, get_settings())
+
+    assert status.worker.state == "unavailable"
+    worker = next(
+        component
+        for component in status.components
+        if component.name == "Background worker"
+    )
+    assert worker.operational == "unavailable"
+    assert worker.readiness == "not_ready"
+
+    verdict = assessment_from_session(db_session, get_settings())
+    assert verdict.status == "loop_dead"
 
 
 def test_the_watchdog_reports_an_empty_queue_as_ok(db_session, session_factory) -> None:
