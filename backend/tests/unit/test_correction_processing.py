@@ -45,10 +45,25 @@ def test_a_positive_award_is_marked() -> None:
             awarded=2,
             review_required=False,
             integrity_failed=False,
-            confidence=0.9,
+            confidence=0.91,
             min_confidence=0.6,
         )
         is ProcessingState.MARKED
+    )
+
+
+def test_an_award_at_the_threshold_needs_a_person() -> None:
+    """The acceptance rule is strictly greater than 0.90."""
+
+    assert (
+        state_for_mark(
+            awarded=2,
+            review_required=False,
+            integrity_failed=False,
+            confidence=0.9,
+            min_confidence=0.6,
+        )
+        is ProcessingState.NEEDS_REVIEW
     )
 
 
@@ -58,7 +73,7 @@ def test_a_confident_zero_is_confirmed() -> None:
             awarded=0,
             review_required=False,
             integrity_failed=False,
-            confidence=0.9,
+            confidence=0.91,
             min_confidence=0.6,
         )
         is ProcessingState.CONFIRMED_ZERO

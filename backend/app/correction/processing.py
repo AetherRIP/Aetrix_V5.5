@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from . import acceptance
+
 #: The existing ``status`` value for each processing state.
 _STATUS_FOR_STATE: dict[str, str] = {
     "MARKED": "AWARDED",
@@ -114,18 +116,40 @@ def state_for_mark(
 ) -> ProcessingState:
     """Classify a parsed mark.
 
-    A zero only becomes ``CONFIRMED_ZERO`` when the model's response was usable,
-    the integrity checks passed, and the confidence clears the review floor.
-    Everything else that carries a mark is either ``MARKED`` or needs a person.
+    A mark may stand without a person only when nothing flagged it **and** its
+    own confidence clears the acceptance threshold.  The threshold is the
+    operator's rule, not an average and not a display value: strictly greater
+    than 0.90, so 0.90 itself and anything below it needs a person.  An operator
+    may raise ``min_confidence`` above 0.90, which raises the bar; it can never
+    lower it below 0.90, because the acceptance rule is the floor.
+
+    A missing or invalid confidence is an absent score, and an absent score is
+    never treated as a confident one.
     """
 
     if review_required or integrity_failed:
         return ProcessingState.NEEDS_REVIEW
+    if not acceptance.qualifies(confidence, floor=min_confidence):
+        return ProcessingState.NEEDS_REVIEW
     if awarded > 0:
         return ProcessingState.MARKED
-    if confidence is None or confidence < min_confidence:
-        return ProcessingState.NEEDS_REVIEW
     return ProcessingState.CONFIRMED_ZERO
+
+
+def review_for_confidence_only(row: object) -> bool:
+    """A review item whose only reason is its confidence score.
+
+    The acceptance threshold makes a question a review item on its own, before
+    any check has had an opinion about it.  That question is exactly the one the
+    independent checks exist for, so buying them is not a wasted request; a
+    question that already carries a concern is with a person and needs no second
+    opinion to reach them.
+    """
+
+    state = str(getattr(row, "processing_state", "") or "")
+    if state != ProcessingState.NEEDS_REVIEW.value:
+        return False
+    return not (getattr(row, "scheme_concerns", None) or ())
 
 
 def ensure_consistent(status: str, state: ProcessingState | str | None) -> None:

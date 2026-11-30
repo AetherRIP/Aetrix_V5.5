@@ -89,6 +89,7 @@ from ...services.provider_calls import ProviderCallService
 from ...storage import build_storage
 from ...storage.base import Storage, StorageError
 from .. import (
+    acceptance,
     criterion_adjudication,
     criterion_identity,
     evidence,
@@ -120,6 +121,7 @@ from ..processing import (
     ProcessingState,
     ensure_consistent,
     is_scoreable,
+    review_for_confidence_only,
     state_for_mark,
     status_for,
 )
@@ -2514,6 +2516,20 @@ class _MarkingRun:
             }
             for finding in recorded_only
         ]
+        # The acceptance decision is recorded beside the award it is about: the
+        # stored confidence, the threshold it was judged against and every reason
+        # it did not pass, so a reader can reconstruct why this question either
+        # stood without a person or was sent to one.  This is the decision as the
+        # marking pass left it; the verification stages may add concerns later,
+        # and the job's own summary records the final counts.
+        acceptance_decision = acceptance.evaluate(mark.confidence, row.scheme_concerns)
+        normalisation_detail = dict(row.normalisation_detail or {})
+        normalisation_detail["acceptance"] = {
+            **acceptance_decision.describe(),
+            "stage": "MARKING",
+            "provisional": True,
+        }
+        row.normalisation_detail = normalisation_detail
         self._write_provenance(
             row, usage_id=usage_id, source=source, sequence=sequence
         )
@@ -3369,6 +3385,12 @@ class AetrixPipeline(CorrectionPipeline):
         detail = {
             "questions": len(leaves),
             "marked": marked,
+            # Why each decision either stands without a person or needs one.
+            # Derived from the stored rows, so it describes what the database
+            # holds rather than what this run meant to store.
+            "acceptance": acceptance.summarise(
+                rows, floor=settings.marking.min_confidence
+            ),
             "unmarked": sum(1 for row in rows if not is_scoreable(row.processing_state)),
             "review_mode": policy.mode,
             "review_reasons": review_reasons[:20],
@@ -5332,6 +5354,11 @@ class AetrixPipeline(CorrectionPipeline):
             row.question_id: row
             for row in rows
             if row.processing_state == ProcessingState.MARKED.value
+            # An award below the acceptance threshold is a review item on the
+            # strength of its score alone: no check has judged it, and the second
+            # opinion is the evidence its reviewer needs.  A row that already
+            # carries a concern is with a person and buys nothing here.
+            or review_for_confidence_only(row)
         }
         targets = sampling.select_targets(
             markable.values(),

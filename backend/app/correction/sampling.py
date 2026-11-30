@@ -25,6 +25,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .processing import review_for_confidence_only
+
 MODE_ECONOMY = "ECONOMY"
 MODE_BALANCED = "BALANCED"
 MODE_ACCURACY = "ACCURACY"
@@ -201,15 +203,19 @@ def select_targets(
     if policy.double_check_budget <= 0:
         return []
     skip = skip or set()
-    # Only a decided, marked question can be re-marked: a confirmed zero is
-    # already a decision, and a review item is already with a person.  Enforcing
-    # that here means a caller cannot buy a second opinion that cannot change
-    # anything.
+    # Only a decided question can be re-marked: a confirmed zero is already a
+    # decision, and a review item that carries a concern is already with a
+    # person.  An award below the acceptance threshold is a review item too, but
+    # on the strength of its score alone — no check has judged it, and it is the
+    # question a second marking exists for, so it keeps its check.
     scored = [
         suspicion_for(row, threshold=policy.double_check_threshold, history=history)
         for row in rows
         if str(row.question_id) not in skip
-        and str(getattr(row, "processing_state", "MARKED")) == "MARKED"
+        and (
+            str(getattr(row, "processing_state", "MARKED")) == "MARKED"
+            or review_for_confidence_only(row)
+        )
     ]
     low = [item for item in scored if item.low_confidence]
     confident = [item for item in scored if not item.low_confidence]

@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import transcription_compare
+from .processing import review_for_confidence_only
 
 STATUS_AGREES = "AGREES"
 STATUS_DIFFERS = "DIFFERS"
@@ -609,7 +610,14 @@ def rank_transcription_targets(
         question_id = str(row.question_id)
         if question_id in skip:
             continue
-        if str(getattr(row, "processing_state", "") or "") not in _ZERO_STATES:
+        # A question sent to review on its score alone has not been judged by any
+        # check, so its reading is still worth buying; one that carries a concern
+        # is with a person already.
+        if str(
+            getattr(row, "processing_state", "") or ""
+        ) not in _ZERO_STATES and not (
+            review_for_confidence_only(row)
+        ):
             continue
         score, signals, reasons = _signals_for(
             row, list(readings_by_question.get(question_id) or ())

@@ -167,9 +167,30 @@ def test_a_question_already_transcribed_is_skipped() -> None:
 
 
 def test_a_question_with_a_person_is_not_transcribed_again() -> None:
-    rows = [_row("1a", awarded=0, answer=None, state="NEEDS_REVIEW")]
+    rows = [
+        _row(
+            "1a",
+            awarded=0,
+            answer=None,
+            state="NEEDS_REVIEW",
+            concerns=[{"code": "PAGE_COVERAGE", "message": "a page was never read"}],
+        )
+    ]
 
     assert transcribe_targets(rows, budget=4) == []
+
+
+def test_a_question_reviewed_for_its_score_alone_is_still_read() -> None:
+    """The acceptance threshold is not a finding: no check has judged the row.
+
+    A low-confidence award is a review item under the acceptance rule, but no
+    check has examined it, so the reading that informs the reviewer is still
+    worth buying.
+    """
+
+    rows = [_row("1a", awarded=0, answer=None, state="NEEDS_REVIEW", confidence=0.4)]
+
+    assert [target.question_id for target in transcribe_targets(rows, budget=4)] == ["1a"]
 
 
 # -- budgets ---------------------------------------------------------------

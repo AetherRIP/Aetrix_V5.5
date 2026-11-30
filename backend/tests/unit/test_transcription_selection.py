@@ -213,9 +213,22 @@ def test_a_row_with_no_readings_still_scores_its_zero() -> None:
 def test_an_open_review_row_is_not_selected_again() -> None:
     """A question a person already decides does not buy another reading."""
 
-    row = _row("8", state="NEEDS_REVIEW", review_required=True)
+    row = _row(
+        "8",
+        state="NEEDS_REVIEW",
+        review_required=True,
+        concerns=[{"code": "PAGE_COVERAGE", "message": "a page was never read"}],
+    )
 
     assert rank_transcription_targets([row], readings={"8": ["18"]}) == []
+
+
+def test_a_row_reviewed_only_for_its_score_is_selected() -> None:
+    """The acceptance rule is not a check: that row still earns its reading."""
+
+    row = _row("8", state="NEEDS_REVIEW", confidence=0.4, review_required=True)
+
+    assert [target.question_id for target in rank_transcription_targets([row])] == ["8"]
 
 
 def test_an_evidence_disagreement_is_a_signal() -> None:

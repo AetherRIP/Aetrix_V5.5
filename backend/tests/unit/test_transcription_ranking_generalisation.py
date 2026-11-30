@@ -75,8 +75,13 @@ def _synthetic_rows() -> list[SimpleNamespace]:
         ]),
         # A complete, confident award: no request is worth buying.
         _row("11", awarded=3, answer="x = 1", confidence=0.99),
-        # Already with a person: a second reading cannot change the outcome.
-        _row("12", state="NEEDS_REVIEW", confidence=0.4),
+        # Already with a person for a finding: another reading cannot change it.
+        _row(
+            "12",
+            state="NEEDS_REVIEW",
+            confidence=0.4,
+            concerns=[{"code": "PAGE_COVERAGE", "message": "a page was never read"}],
+        ),
         # A non-zero award with a bare quoted number: the pilot-shaped signal is
         # gated on a zero, so this row carries no signal at all.
         _row("13", awarded=2, answer=None, confidence=0.9),

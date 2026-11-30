@@ -101,29 +101,61 @@ class WorkspaceService:
                 )
             )
         }
+        # Every figure on the dashboard is arithmetic over one workspace, and
+        # each separate count is a full round trip to the database — which on this
+        # deployment is the dominant cost of the request.  Asking for all six in
+        # one statement keeps the answer identical and removes five trips.
+        assignments, submissions, jobs_active, awaiting_review, failed_jobs, approved = (
+            int(value or 0)
+            for value in self.session.execute(
+                select(
+                    select(func.count())
+                    .select_from(Assignment)
+                    .where(Assignment.tenant_id == tenant)
+                    .scalar_subquery(),
+                    select(func.count())
+                    .select_from(Submission)
+                    .where(Submission.tenant_id == tenant)
+                    .scalar_subquery(),
+                    select(func.count())
+                    .select_from(CorrectionJob)
+                    .where(
+                        CorrectionJob.tenant_id == tenant,
+                        CorrectionJob.state.in_(active),
+                    )
+                    .scalar_subquery(),
+                    select(func.count())
+                    .select_from(CorrectionJob)
+                    .where(
+                        CorrectionJob.tenant_id == tenant,
+                        CorrectionJob.state
+                        == JobState.REVIEW_REQUIRED.value,
+                    )
+                    .scalar_subquery(),
+                    # A parked job is waiting for an operator, not broken; the
+                    # lifecycle documents RETRY_SUSPENDED as "not a failure", so
+                    # it is excluded.
+                    select(func.count())
+                    .select_from(CorrectionJob)
+                    .where(
+                        CorrectionJob.tenant_id == tenant,
+                        CorrectionJob.state == JobState.FAILED.value,
+                    )
+                    .scalar_subquery(),
+                    select(func.count())
+                    .select_from(JobApproval)
+                    .where(JobApproval.tenant_id == tenant)
+                    .scalar_subquery(),
+                )
+            ).one()
+        )
         return DashboardRead(
-            assignments=self._count(Assignment, Assignment.tenant_id == tenant),
-            submissions=self._count(Submission, Submission.tenant_id == tenant),
-            jobs_active=self._count(
-                CorrectionJob,
-                CorrectionJob.tenant_id == tenant,
-                CorrectionJob.state.in_(active),
-            ),
-            awaiting_review=self._count(
-                CorrectionJob,
-                CorrectionJob.tenant_id == tenant,
-                CorrectionJob.state == JobState.REVIEW_REQUIRED.value,
-            ),
-            # A parked job is waiting for an operator, not broken; the lifecycle
-            # documents RETRY_SUSPENDED as "not a failure", so it is excluded.
-            failed_jobs=self._count(
-                CorrectionJob,
-                CorrectionJob.tenant_id == tenant,
-                CorrectionJob.state == JobState.FAILED.value,
-            ),
-            approved_results=self._count(
-                JobApproval, JobApproval.tenant_id == tenant
-            ),
+            assignments=assignments,
+            submissions=submissions,
+            jobs_active=jobs_active,
+            awaiting_review=awaiting_review,
+            failed_jobs=failed_jobs,
+            approved_results=approved,
             recent_jobs=[
                 {
                     "id": str(job.id),

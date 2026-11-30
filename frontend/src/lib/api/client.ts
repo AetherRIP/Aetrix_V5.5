@@ -19,6 +19,56 @@ export type RequestOptions = {
   signal?: AbortSignal
 }
 
+/**
+ * Reads this tab has already asked for, so one screen does not ask four times.
+ *
+ * The engine is a long way from the browser: one round trip to the database
+ * costs as much as a whole static asset, and several components legitimately
+ * want the same read at the same moment — the session (`/me`) is the clearest
+ * case, and it was being fetched four times before the first screen could
+ * render. Sharing the in-flight promise makes those callers one request, and a
+ * short lifetime lets a route that remounts reuse the answer it just received.
+ *
+ * The key contains the access token, so a read is never shared between two
+ * accounts, and every write clears the cache: a GET issued after a mutation
+ * cannot return the state the mutation replaced.
+ */
+const READ_TTL_MS = 5_000
+const READ_CACHE_LIMIT = 64
+
+const reads = new Map<string, { at: number; promise: Promise<ApiResult<unknown>> }>()
+
+/** Drops every cached read. Writes call it so a stale row is never re-served. */
+export function invalidateReads(): void {
+  reads.clear()
+}
+
+function remember<T>(key: string, promise: Promise<ApiResult<T>>): void {
+  reads.set(key, { at: Date.now(), promise: promise as Promise<ApiResult<unknown>> })
+  if (reads.size <= READ_CACHE_LIMIT) return
+  const oldest = reads.keys().next().value
+  if (oldest !== undefined) reads.delete(oldest)
+}
+
+/**
+ * The caller's abort only stops that caller waiting; the shared request keeps
+ * going for whoever else asked for it. Reporting a cancellation as an error is
+ * safe because every caller checks `live` before using a result.
+ */
+function withAbort<T>(promise: Promise<ApiResult<T>>, signal?: AbortSignal): Promise<ApiResult<T>> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve({ status: 'error', reason: 'The read was cancelled.' })
+  return new Promise((resolve) => {
+    const settle = (result: ApiResult<T>) => {
+      signal.removeEventListener('abort', settleAbort)
+      resolve(result)
+    }
+    const settleAbort = () => resolve({ status: 'error', reason: 'The read was cancelled.' })
+    signal.addEventListener('abort', settleAbort, { once: true })
+    void promise.then(settle)
+  })
+}
+
 async function failure(response: Response): Promise<ApiResult<never>> {
   let reason = `The engine rejected the request (${response.status}).`
   let errorCode: string | undefined
@@ -48,6 +98,8 @@ export async function apiRequest<T>(
   options: RequestOptions = {},
 ): Promise<ApiResult<T>> {
   if (!isApiConfigured) return unavailable<T>()
+  const method = (init.method ?? 'GET').toUpperCase()
+  if (method !== 'GET') invalidateReads()
 
   const headers = new Headers(init.headers)
   headers.set('accept', 'application/json')
@@ -84,8 +136,16 @@ export async function apiRequest<T>(
   }
 }
 
-export async function apiGet<T>(path: string, options?: RequestOptions): Promise<ApiResult<T>> {
-  return apiRequest<T>(path, { method: 'GET' }, options)
+export function apiGet<T>(path: string, options?: RequestOptions): Promise<ApiResult<T>> {
+  if (!isApiConfigured) return Promise.resolve(unavailable<T>())
+  const key = `${options?.token ?? 'anonymous'}|${path}`
+  const cached = reads.get(key)
+  if (cached && Date.now() - cached.at < READ_TTL_MS) {
+    return withAbort(cached.promise as Promise<ApiResult<T>>, options?.signal)
+  }
+  const pending = apiRequest<T>(path, { method: 'GET' }, { token: options?.token })
+  remember(key, pending)
+  return withAbort(pending, options?.signal)
 }
 
 export async function apiPost<T>(

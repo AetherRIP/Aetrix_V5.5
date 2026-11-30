@@ -66,6 +66,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
         expose_headers=["X-Request-ID"],
+        # The interface is served from a different origin, so every request was
+        # preceded by its own preflight: two round trips to Dubai for one read,
+        # at ~160 ms each.  Letting the browser keep the preflight answer removes
+        # the extra trip without widening what the engine allows.
+        max_age=86_400,
     )
 
     install_exception_handlers(app)

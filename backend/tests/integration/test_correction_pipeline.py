@@ -186,7 +186,15 @@ def _settings(
                     )
                     for model in declared
                 }
-            )
+            ),
+            # Three primaries can now be walked before the route reaches the
+            # secondary models, so the declared ceiling of six is needed here: a
+            # smaller one would stop the walk mid-route and the test would fail
+            # on the budget instead of on the behaviour it is about.  The
+            # ceiling itself is proven in tests/unit/test_marking_route.py.
+            "provider": settings.provider.model_copy(
+                update={"max_requests_per_operation": 8}
+            ),
         }
     )
     if overrides:
@@ -579,7 +587,11 @@ def test_the_double_check_records_agreement_without_changing_a_mark(
 
     outcome = _run(monkeypatch, session_factory, job.id, settings, StubProvider(LOW_CONFIDENCE))
 
-    assert outcome.state is JobState.FINALIZING, outcome.detail
+    # 1a is recorded at 0.70, below the automatic-acceptance threshold, so a
+    # person decides it and the paper cannot finalise on its own; that is the
+    # acceptance rule working, not a disagreement.  Both questions still earn the
+    # second opinion they were selected for, and it changes neither award.
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
     # Two questions earn a second opinion: 1a is low confidence, and 1b takes
     # full marks on a three-mark question, which is worth confirming.
     assert outcome.detail["double_check"] == {
@@ -837,7 +849,10 @@ def test_a_second_award_above_the_maximum_is_unverifiable_not_a_disagreement(
         monkeypatch, session_factory, job.id, settings, OverMaxSecondOpinion(LOW_CONFIDENCE)
     )
 
-    assert outcome.state is JobState.FINALIZING, outcome.detail
+    # 1a is recorded at 0.70, so the acceptance rule sends it to a person and the
+    # paper cannot finalise by itself; that is unrelated to the unusable second
+    # opinion, which must not be read as a disagreement.
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
     assert outcome.detail["double_check"]["unverifiable"] == 2
     assert outcome.detail["double_check"]["disagreements"] == 0
 
@@ -865,11 +880,13 @@ def test_a_second_award_above_the_maximum_is_unverifiable_not_a_disagreement(
     for question_id, first_award in (("1a", 2), ("1b", 3)):
         row = rows[question_id]
         assert row.awarded_marks == first_award
-        assert row.processing_state == "MARKED"
         assert not any(
             concern["code"] == "DOUBLE_CHECK_DISAGREEMENT"
             for concern in row.scheme_concerns
         )
+    # 1b was decided on its own merits; 1a stays a review item on its score.
+    assert rows["1b"].processing_state == "MARKED"
+    assert rows["1a"].processing_state == "NEEDS_REVIEW"
 
 
 def test_the_double_check_is_not_asked_twice_for_the_same_question(

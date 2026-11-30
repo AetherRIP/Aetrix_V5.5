@@ -392,3 +392,51 @@ def test_absent_reading_does_not_claim_a_missed_answer():
     )
     assert verdict.status == es.UNVERIFIABLE
     assert verdict.reason == es.REASON_NO_READING
+
+
+def test_a_method_mark_is_not_compared_with_the_final_answer():
+    """A scheme row can carry the question's answer on a method mark.
+
+    This is the shape that sent correct, fully supported answers to a person: the
+    scheme's transcription attaches ``x = 4`` to ``M1`` as well as ``A1``, so the
+    student's ``2x = 8`` was compared with ``4``, declared a contradiction, and a
+    two-mark answer at 0.95 confidence was queued for human review.
+    """
+
+    assessment = es.assess_question(
+        [("2x = 8", "M1"), ("x = 4", "A1")],
+        transcript="2x = 8\nx = 4",
+        reading_status="AGREES",
+        expected_answers={"M1": "x = 4", "A1": "x = 4"},
+    )
+
+    assert assessment.status == es.STATUS_PASS
+    support = _layers(assessment, es.LAYER_SUPPORT)
+    assert support[0].status == es.NOT_APPLICABLE
+    assert support[0].reason == es.REASON_METHOD_MARK
+    assert support[1].status == es.SUPPORTED
+
+
+def test_an_answer_mark_that_contradicts_the_scheme_is_still_a_failure():
+    """Skipping method marks must not weaken the final-answer check."""
+
+    assessment = es.assess_question(
+        [("x = 7", "A1")],
+        transcript="x = 7",
+        reading_status="AGREES",
+        expected_answers={"A1": "x = 4"},
+    )
+
+    assert assessment.status == es.STATUS_FAIL
+    assert assessment.failed_layer == es.LAYER_SUPPORT
+
+
+def test_an_uncoded_quotation_is_still_compared():
+    """Without a code the layer cannot tell what was awarded: it stays strict."""
+
+    assert es.is_answer_bearing(None) is True
+    assert es.is_answer_bearing("A1") is True
+    assert es.is_answer_bearing("B2") is True
+    assert es.is_answer_bearing("M1") is False
+    assert es.is_answer_bearing("M1FT") is False
+    assert es.is_answer_bearing("m2") is False

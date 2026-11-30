@@ -36,6 +36,7 @@ here reads a model's confidence.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -290,6 +291,53 @@ def attribution(quote: str, *, other_question_texts: Iterable[str]) -> LayerVerd
     return LayerVerdict(LAYER_ATTRIBUTION, SUPPORTED, "OWN_QUESTION")
 
 
+#: Why a method mark is not judged by the final-answer comparison.
+REASON_METHOD_MARK = "METHOD_MARK_NOT_ANSWER_BEARING"
+
+#: Mark-point codes that award the final answer rather than a step towards it.
+#: A scheme's accuracy and independent marks (``A1``, ``B1``) state the answer the
+#: script should reach; a method mark (``M1``, ``M2``, ``M1FT``) awards the working
+#: that leads there.  A scheme transcription can attach the question's answer to a
+#: method row as well — 117 method criteria on this deployment do — and comparing
+#: that row's quotation with the answer says a correct step is wrong.
+_ANSWER_BEARING_PREFIXES = ("A", "B")
+
+
+def is_answer_bearing(criterion_code: str | None) -> bool:
+    """Whether a criterion code names a final-answer mark point.
+
+    An absent code is treated as answer-bearing: without a code the layer cannot
+    tell what the quotation was awarded against, and comparing it keeps a real
+    contradiction visible.  Only a code that positively names a method mark skips
+    the comparison.
+    """
+
+    text = str(criterion_code or "").strip().upper()
+    if not text:
+        return True
+    return text.startswith(_ANSWER_BEARING_PREFIXES)
+
+
+#: A single-variable left-hand side: ``x``, ``y``, ``p_1``.
+_SYMBOL_SIDE = re.compile(r"^[A-Za-z](?:_[A-Za-z0-9]+)?$")
+
+
+def _equation_value(text: str) -> str | None:
+    """The value side of ``x = 4``, or ``None`` when the text is not that shape.
+
+    Comparing whole equations made ``x = 7`` pass against ``x = 4``: the shared
+    ``x`` was enough for SymPy to call the two equal, so a wrong final answer was
+    reported as supported.  When both sides are a single variable equated to an
+    expression, the expressions are what have to agree.
+    """
+
+    head, separator, tail = str(text or "").partition("=")
+    left, right = head.strip(), tail.strip()
+    if not separator or not left or not right:
+        return None
+    return right if _SYMBOL_SIDE.match(left) else None
+
+
 def support(
     quote: str, *, expected_answer: str | None, criterion_code: str | None = None
 ) -> LayerVerdict:
@@ -299,12 +347,21 @@ def support(
     comparison is SymPy's: a final-answer mark is supported by an equivalent
     expression and contradicted by one that is provably different.  A method mark
     has no expected answer to compare against, so this layer says
-    ``NOT_APPLICABLE`` rather than pretending the expansion equals the answer.
+    ``NOT_APPLICABLE`` rather than pretending the expansion equals the answer —
+    even when the scheme's own row carries the question's final answer, which is
+    how a correct expansion was reported as contradicting the mark it earned.
     ``UNVERIFIABLE`` is returned when a comparison cannot be read as mathematics;
     it is never treated as support.
     """
 
     expected = (expected_answer or "").strip()
+    if expected and not is_answer_bearing(criterion_code):
+        return LayerVerdict(
+            LAYER_SUPPORT,
+            NOT_APPLICABLE,
+            REASON_METHOD_MARK,
+            {"criterion": criterion_code, "quoted": quote},
+        )
     if not expected:
         return LayerVerdict(
             LAYER_SUPPORT,
@@ -312,7 +369,12 @@ def support(
             REASON_NO_EXPECTED_ANSWER,
             {"criterion": criterion_code},
         )
-    verdict = _equivalent(quote, expected)
+    quoted_value = _equation_value(quote)
+    expected_value = _equation_value(expected)
+    if quoted_value is not None and expected_value is not None:
+        verdict = _equivalent(quoted_value, expected_value)
+    else:
+        verdict = _equivalent(quote, expected)
     if verdict is True:
         return LayerVerdict(
             LAYER_SUPPORT,
@@ -487,6 +549,7 @@ __all__ = [
     "REASON_CONTRADICTS_EXPECTED",
     "REASON_EQUIVALENT_FORM",
     "REASON_MATCHES_EXPECTED",
+    "REASON_METHOD_MARK",
     "REASON_NOT_PRESENT",
     "REASON_NO_EXPECTED_ANSWER",
     "REASON_NO_QUOTES",
@@ -504,6 +567,7 @@ __all__ = [
     "attribution",
     "criterion_layer",
     "existence",
+    "is_answer_bearing",
     "may_present",
     "missing_final_answer",
     "support",
