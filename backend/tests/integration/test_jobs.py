@@ -139,6 +139,60 @@ def test_exhausted_attempts_fail_instead_of_reclaiming(paper, identity, db_sessi
     assert failed.error_code == "MAX_ATTEMPTS_EXHAUSTED"
 
 
+def test_exhausted_attempts_release_the_lease(paper, identity, db_session) -> None:
+    job = service(db_session).create(principal_for(identity.user_a), make_payload(paper)).job
+    job.attempts = job.max_attempts
+    job.lease_owner = "worker-0"
+    job.lease_expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+
+    assert JobRepository(db_session).claim_next(worker_id="worker-1", lease_seconds=60) is None
+
+    db_session.expire_all()
+    failed = db_session.get(CorrectionJob, job.id)
+    assert failed.state == "FAILED"
+    # A failed job is finished for execution: holding a lease made the row look
+    # reapable, and reaping it again raised IllegalTransition.
+    assert failed.lease_owner is None
+    assert failed.lease_expires_at is None
+
+
+def test_reaping_ignores_a_failed_job_holding_an_expired_lease(
+    paper, identity, db_session
+) -> None:
+    """The poison row that killed the worker's claim loop in production."""
+
+    job = service(db_session).create(principal_for(identity.user_a), make_payload(paper)).job
+    job.state = JobState.FAILED.value
+    job.attempts = job.max_attempts
+    job.retryable = False
+    job.error_code = "MAX_ATTEMPTS_EXHAUSTED"
+    job.error_message = "The job exhausted its attempt budget before being claimed."
+    job.lease_owner = "worker-0"
+    job.lease_expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+
+    # Must not raise: an exception here stopped the only marking thread at
+    # startup, so accepted jobs never left CREATED.
+    reaped = JobRepository(db_session).reap_expired(max_attempts=job.max_attempts)
+    assert reaped == 1
+
+    db_session.expire_all()
+    failed = db_session.get(CorrectionJob, job.id)
+    assert failed.state == "FAILED"
+    assert failed.error_code == "MAX_ATTEMPTS_EXHAUSTED"
+    assert failed.lease_owner is None
+    assert failed.lease_expires_at is None
+
+    # And the queue is still claimable straight afterwards.
+    queued = service(db_session).create(
+        principal_for(identity.user_a), make_payload(paper, key="key-00000002")
+    ).job
+    claimed = JobRepository(db_session).claim_next(worker_id="worker-1", lease_seconds=60)
+    assert claimed is not None
+    assert claimed.id == queued.id
+
+
 def test_cancel_is_terminal_and_idempotent(paper, identity, db_session) -> None:
     actor = principal_for(identity.user_a)
     job = service(db_session).create(actor, make_payload(paper)).job

@@ -381,10 +381,18 @@ class JobRunner:
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or self._stop
-        with self._session_factory() as session:
-            reaped = JobRepository(session).reap_expired(
-                max_attempts=self._settings.worker.max_attempts
-            )
+        try:
+            with self._session_factory() as session:
+                reaped = JobRepository(session).reap_expired(
+                    max_attempts=self._settings.worker.max_attempts
+                )
+        except Exception:
+            # Reaping is housekeeping, not marking.  Letting a row it cannot
+            # reconcile escape here ended this thread before it ever claimed a
+            # job, and the heartbeat thread kept /status reporting a healthy
+            # worker while the queue grew.  Log it and keep claiming.
+            log.exception("reaping expired leases failed; continuing to claim work")
+            reaped = 0
         if reaped:
             log.warning("reaped expired leases", extra={"extra_fields": {"count": reaped}})
         while not stop.is_set():

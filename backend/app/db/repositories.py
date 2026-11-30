@@ -1055,6 +1055,11 @@ class JobRepository:
             job.error_code = "MAX_ATTEMPTS_EXHAUSTED"
             job.error_message = "The job exhausted its attempt budget before being claimed."
             job.retryable = False
+            # A failed job is finished for execution, so it must not keep a
+            # lease.  Leaving one behind made the row look reapable and turned
+            # it into the poison that stopped the worker's claim loop.
+            job.lease_owner = None
+            job.lease_expires_at = None
             self.transition(
                 job,
                 JobState.FAILED,
@@ -1112,8 +1117,17 @@ class JobRepository:
         Called on worker start and periodically.  A job with attempts left is
         released so it can be claimed again; a job with no attempts left is
         failed with a terminal error instead of being silently retried.
+
+        Only a job that has not finished executing may be reaped.  A job that
+        is already ``FAILED`` (or otherwise finished) still carries whatever
+        lease it held when it stopped; re-transitioning it ``FAILED -> FAILED``
+        raises ``IllegalTransition``, and because this runs inside the worker's
+        claim loop that exception ended the only marking thread while the
+        heartbeat thread kept reporting the worker healthy.  Every job accepted
+        afterwards stayed ``CREATED`` forever.
         """
         now = utcnow()
+        finished = [state.value for state in EXECUTION_FINISHED_STATES]
         jobs = list(
             self.session.scalars(
                 select(CorrectionJob)
@@ -1121,12 +1135,22 @@ class JobRepository:
                     CorrectionJob.lease_owner.is_not(None),
                     CorrectionJob.lease_expires_at.is_not(None),
                     CorrectionJob.lease_expires_at < now,
+                    CorrectionJob.state.not_in(finished),
                 )
                 .with_for_update(skip_locked=True)
             )
         )
         count = 0
         for job in jobs:
+            if JobState(job.state) in EXECUTION_FINISHED_STATES:
+                # Guard against a row that finished between the read and the
+                # lock.  Clearing the leftover lease also removes the row from
+                # every later sweep, so one finished job cannot poison this
+                # loop again.
+                job.lease_owner = None
+                job.lease_expires_at = None
+                count += 1
+                continue
             if job.attempts >= min(job.max_attempts, max_attempts):
                 job.error_code = "LEASE_EXPIRED"
                 job.error_message = "The worker lease expired and the attempt budget is exhausted."
