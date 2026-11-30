@@ -1127,7 +1127,9 @@ class JobRepository:
         afterwards stayed ``CREATED`` forever.
         """
         now = utcnow()
-        finished = [state.value for state in EXECUTION_FINISHED_STATES]
+        # Finished rows are selected too, so their leftover lease is cleared and
+        # they never come back into this sweep. The loop below never transitions
+        # them: doing that was the FAILED -> FAILED that killed the marking loop.
         jobs = list(
             self.session.scalars(
                 select(CorrectionJob)
@@ -1135,7 +1137,6 @@ class JobRepository:
                     CorrectionJob.lease_owner.is_not(None),
                     CorrectionJob.lease_expires_at.is_not(None),
                     CorrectionJob.lease_expires_at < now,
-                    CorrectionJob.state.not_in(finished),
                 )
                 .with_for_update(skip_locked=True)
             )

@@ -1002,6 +1002,25 @@ class WorkerSettings(BaseModel):
     heartbeat_seconds: int = Field(default=20, ge=5, le=1800)
     max_attempts: int = Field(default=3, ge=1, le=10)
 
+    #: How long the marking loop may go without publishing a poll before it is
+    #: no longer trusted.  The loop polls once a second when idle and holds a
+    #: live lease while marking, so this window only has to tolerate a slow
+    #: database — a heartbeat thread is never enough on its own.
+    loop_grace_seconds: int = Field(default=180, ge=30, le=3600)
+    #: How often the queue is swept for expired leases and backlog.
+    watchdog_interval_seconds: float = Field(default=30.0, ge=5.0, le=600.0)
+    #: How long an unclaimed job may wait before the queue is called stalled.
+    #: A whole-paper correction legitimately runs for many minutes, so this is
+    #: measured on *unclaimed* work only.
+    queue_stale_seconds: int = Field(default=900, ge=120, le=86_400)
+    #: Age at which a job that is still renewing its lease is reported as long
+    #: running (visible, not treated as stuck).
+    stuck_job_seconds: int = Field(default=3600, ge=300, le=86_400)
+    #: Restarts allowed for a marking thread inside ``restart_window_seconds``
+    #: before the process exits and systemd restarts it cleanly.
+    max_loop_restarts: int = Field(default=5, ge=1, le=50)
+    restart_window_seconds: int = Field(default=300, ge=30, le=3600)
+
     @model_validator(mode="after")
     def _heartbeat_fits_inside_lease(self) -> WorkerSettings:
         if self.heartbeat_seconds >= self.lease_seconds:

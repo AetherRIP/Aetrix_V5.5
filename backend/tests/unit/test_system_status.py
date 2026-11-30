@@ -21,6 +21,14 @@ class FakeHeartbeat:
         self.last_seen_at = last_seen_at
 
 
+class FakeLoop:
+    """The marking loop's own row, separate from the process heartbeat."""
+
+    def __init__(self, last_seen_at: datetime, *, polls: int = 12, errors: int = 0) -> None:
+        self.last_seen_at = last_seen_at
+        self.detail = {"polls": polls, "errors": errors}
+
+
 class FakeSession:
     """A session stand-in: no database, no SQL, only the two calls the probe makes."""
 
@@ -28,10 +36,17 @@ class FakeSession:
         self,
         *,
         heartbeat: FakeHeartbeat | None = None,
+        loop: FakeLoop | None = None,
+        loop_present: bool = True,
         database_down: bool = False,
         table_missing: bool = False,
     ) -> None:
         self.heartbeat = heartbeat
+        # A live process is assumed to have a live marking loop unless a test
+        # says otherwise; the dead-loop case is the one under test.
+        if loop is None and loop_present and heartbeat is not None:
+            loop = FakeLoop(heartbeat.last_seen_at)
+        self.loop = loop
         self.database_down = database_down
         self.table_missing = table_missing
         self.rolled_back = 0
@@ -40,9 +55,11 @@ class FakeSession:
         if self.database_down:
             raise RuntimeError("connection refused")
 
-    def get(self, _model: object, _key: str) -> FakeHeartbeat | None:
+    def get(self, _model: object, key: str) -> FakeHeartbeat | FakeLoop | None:
         if self.table_missing:
             raise ProgrammingError("SELECT 1", {}, Exception("relation does not exist"))
+        if key == "worker-loop":
+            return self.loop
         return self.heartbeat
 
     def rollback(self) -> None:
@@ -51,7 +68,12 @@ class FakeSession:
 
 def _settings(heartbeat_seconds: int = 20, live_provider: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
-        worker=SimpleNamespace(heartbeat_seconds=heartbeat_seconds),
+        worker=SimpleNamespace(
+            heartbeat_seconds=heartbeat_seconds,
+            loop_grace_seconds=180,
+            queue_stale_seconds=900,
+            stuck_job_seconds=3600,
+        ),
         features=SimpleNamespace(live_provider=live_provider),
         env=SimpleNamespace(value="development"),
     )
@@ -369,6 +391,7 @@ def test_every_component_carries_a_diagnostic() -> None:
         "HTTP API",
         "PostgreSQL",
         "Background worker",
+        "Queue watchdog",
         "AI provider",
     }
     assert all(component.diagnostic.strip() for component in status.components)

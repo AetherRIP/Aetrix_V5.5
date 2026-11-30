@@ -661,6 +661,11 @@ class JobService:
         return job
 
     def finish(self, job: CorrectionJob, *, actor: str = "system") -> CorrectionJob:
+        # Finalisation is retried by design: a worker can lose its lease between
+        # persisting results and marking the job complete. Finishing a job that
+        # is already complete is a no-op, not an illegal transition.
+        if JobState(job.state) is JobState.COMPLETED:
+            return job
         if JobState(job.state) is JobState.CANCELLED:
             return job
         if JobState(job.state) is not JobState.FINALIZING:

@@ -10,15 +10,24 @@ export type Loaded<T> =
 
 /**
  * Runs a loader when its key changes. A null loader means the screen cannot ask
- * yet (no workspace session), which is reported as an explicit state rather than
- * an indefinite spinner.
+ * yet, which is reported explicitly rather than as an indefinite spinner.
+ *
+ * `pending` says *why* the loader is null: the screen is still resolving the
+ * session it needs. Without it a dashboard showed "Pipeline unavailable" while
+ * `/me` was still in flight, blaming the engine for a request never sent.
  */
+export type ResourceOptions = { pending?: boolean }
+
 export function useResource<T>(
   key: string,
   loader: ((signal: AbortSignal) => Promise<ApiResult<T>>) | null,
+  options: ResourceOptions = {},
 ): [Loaded<T>, () => void] {
+  const pending = options.pending === true
   const [state, setState] = useState<Loaded<T>>(
-    loader ? { state: 'loading' } : { state: 'unavailable', reason: 'A workspace session is required.' },
+    loader || pending
+      ? { state: 'loading' }
+      : { state: 'unavailable', reason: 'A workspace session is required.' },
   )
   const [tick, setTick] = useState(0)
   const ref = useRef(loader)
@@ -27,7 +36,11 @@ export function useResource<T>(
   useEffect(() => {
     const current = ref.current
     if (!current) {
-      setState({ state: 'unavailable', reason: 'A workspace session is required.' })
+      setState(
+        pending
+          ? { state: 'loading' }
+          : { state: 'unavailable', reason: 'A workspace session is required.' },
+      )
       return
     }
     const controller = new AbortController()
@@ -49,7 +62,7 @@ export function useResource<T>(
       live = false
       controller.abort()
     }
-  }, [key, tick])
+  }, [key, tick, pending])
 
   const reload = useCallback(() => setTick((value) => value + 1), [])
   return [state, reload]

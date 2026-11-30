@@ -22,9 +22,11 @@ from sqlalchemy.orm import Session
 from .core.config import Settings, get_settings
 from .core.logging import configure_logging, get_logger
 from .db.models import ServiceHeartbeat
+from .db.repositories import JobRepository
 from .db.session import get_session_factory
 from .jobs.pipeline import build_pipeline
 from .jobs.runner import JobRunner
+from .jobs.supervision import LoopSignal, RestartPolicy, run_watchdog
 
 log = get_logger("aetrix.worker")
 
@@ -329,7 +331,7 @@ def run(settings: Settings | None = None) -> int:
     classroom_monitor = _start_classroom_monitoring(session_factory, resolved, stop)
     extraction = _start_extraction(session_factory, resolved, stop)
 
-    threads: list[threading.Thread] = []
+    runners: list[tuple[int, JobRunner, threading.Thread]] = []
     for index in range(resolved.worker.concurrency):
         worker_id = f"{host}-{getpid()}-{index}"
         runner = JobRunner(
@@ -338,34 +340,108 @@ def run(settings: Settings | None = None) -> int:
             settings=resolved,
             worker_id=worker_id,
             stop_event=stop,
+            # The heartbeat thread cannot speak for this loop: it kept beating
+            # after the only marking thread had died, and every accepted job
+            # stayed CREATED while /status reported a healthy worker.
+            loop_signal=LoopSignal(session_factory, worker_id=worker_id),
         )
         thread = threading.Thread(
             target=runner.run_forever, name=f"aetrix-worker-{index}", daemon=False
         )
-        threads.append(thread)
+        runners.append((index, runner, thread))
 
-    for thread in threads:
+    for _, _, thread in runners:
         thread.start()
+
+    watchdog = threading.Thread(
+        target=run_watchdog,
+        args=(session_factory, resolved, stop),
+        kwargs={
+            "reap": lambda session: JobRepository(session).reap_expired(
+                max_attempts=resolved.worker.max_attempts
+            )
+        },
+        name="aetrix-queue-watchdog",
+        daemon=True,
+    )
+    watchdog.start()
+
     log.info(
         "worker started",
         extra={
             "extra_fields": {
                 "concurrency": resolved.worker.concurrency,
                 "pipeline": pipeline.name,
+                "watchdog_interval_seconds": resolved.worker.watchdog_interval_seconds,
             }
         },
     )
 
-    for thread in threads:
-        thread.join()
+    # Supervision.  A marking thread that dies must not leave the process
+    # heartbeating over a dead queue: restart it a bounded number of times, and
+    # if it keeps dying exit non-zero so systemd restarts a clean process.
+    policy = RestartPolicy(
+        max_restarts=resolved.worker.max_loop_restarts,
+        window_seconds=float(resolved.worker.restart_window_seconds),
+    )
+    exit_code = 0
+    while not stop.is_set():
+        moment = time.monotonic()
+        for index, runner, thread in list(runners):
+            if thread.is_alive():
+                continue
+            if stop.is_set():
+                break
+            if not policy.allow(moment):
+                log.critical(
+                    "a marking loop keeps dying; exiting so the process is restarted",
+                    extra={
+                        "extra_fields": {
+                            "worker": runner.worker_id,
+                            "restarts": len(policy),
+                            "window_seconds": policy.window_seconds,
+                        }
+                    },
+                )
+                exit_code = 1
+                stop.set()
+                break
+            delay = policy.delay()
+            policy.record(moment)
+            log.error(
+                "a marking loop died; restarting it",
+                extra={
+                    "extra_fields": {
+                        "worker": runner.worker_id,
+                        "restart_in_seconds": delay,
+                        "restarts": len(policy),
+                    }
+                },
+            )
+            if stop.wait(delay):
+                break
+            replacement = threading.Thread(
+                target=runner.run_forever,
+                name=f"aetrix-worker-{index}",
+                daemon=False,
+            )
+            replacement.start()
+            runners[index] = (index, runner, replacement)
+        stop.wait(1.0)
+
+    for _, _, thread in runners:
+        thread.join(timeout=5)
     extraction.join()
     heartbeat.join(timeout=2.0)
     if quota_sync is not None:
         quota_sync.join(timeout=2.0)
     if classroom_monitor is not None:
         classroom_monitor.join(timeout=2.0)
-    log.info("worker process stopped")
-    return 0
+    log.info(
+        "worker process stopped",
+        extra={"extra_fields": {"exit_code": exit_code}},
+    )
+    return exit_code
 
 
 def run_once(settings: Settings | None = None) -> int:

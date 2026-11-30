@@ -22,6 +22,7 @@ import { Icon } from '../components/ui/Icons'
 import { workspaceAllocations, type WorkspaceAllocation } from '../lib/api/allocations'
 import { useEngineSession } from '../lib/api/session'
 import { useResource } from '../lib/api/useResource'
+import type { Loaded } from '../lib/api/useResource'
 import type {
   AuditEventPage,
   Dashboard as DashboardData,
@@ -480,6 +481,25 @@ function ClassroomPanel({
   )
 }
 
+/**
+ * The flow header's note names whichever component is actually silent. An
+ * unresolved session is not an engine outage, and a failed widget is not the
+ * whole pipeline.
+ */
+function flowNote(
+  state: Loaded<DashboardData>['state'],
+  sessionPending: boolean,
+): string {
+  if (state === 'ok') return 'Current state counts, not conversion'
+  if (state === 'loading') {
+    return sessionPending ? 'Resolving your workspace session' : 'Reading the engine'
+  }
+  if (state === 'unavailable') {
+    return sessionPending ? 'Resolving your workspace session' : 'No workspace is linked'
+  }
+  return 'The engine did not answer this read'
+}
+
 function Dashboard() {
   const { user } = useAuth()
   const session = useEngineSession()
@@ -487,41 +507,52 @@ function Dashboard() {
   const firstName = name.split(/\s+/)[0] || name
   const workspace = session.tenantId
 
+  // The session resolves asynchronously: while it does, no request has failed.
+  // Treating that gap as engine unavailability was the dashboard's false alarm.
+  const sessionPending = session.status === 'loading'
+
   const [dashboardState, reloadDashboard] = useResource<DashboardData>(
     workspace ?? 'none',
     workspace
       ? (signal) => workspaceService.dashboard(workspace, { token: session.token, signal })
       : null,
+    { pending: sessionPending },
   )
+  const pending = { pending: sessionPending }
   const [reportsState, reloadReports] = useResource<ReportRow[]>(
     `reports:${workspace ?? 'none'}`,
     workspace
       ? (signal) => workspaceService.reports(workspace, { token: session.token, signal })
       : null,
+    pending,
   )
   const [gradebookState, reloadGradebook] = useResource<Gradebook>(
     `gradebook:${workspace ?? 'none'}`,
     workspace
       ? (signal) => workspaceService.gradebook(workspace, { token: session.token, signal })
       : null,
+    pending,
   )
   const [inboxState, reloadInbox] = useResource<InboxItem[]>(
     `inbox:${workspace ?? 'none'}`,
     workspace
       ? (signal) => workspaceService.inbox(workspace, { token: session.token, signal })
       : null,
+    pending,
   )
   const [classesState, reloadClasses] = useResource<SchoolClass[]>(
     `classes:${workspace ?? 'none'}`,
     workspace
       ? (signal) => rosterService.classes(workspace, { token: session.token, signal })
       : null,
+    pending,
   )
   const [allocationsState, reloadAllocations] = useResource<WorkspaceAllocation[]>(
     `classroom-allocations:${workspace ?? 'none'}`,
     workspace
       ? (signal) => workspaceAllocations(workspace, { token: session.token, signal })
       : null,
+    pending,
   )
   const [auditState, reloadAudit] = useResource<AuditEventPage>(
     `audit:${workspace ?? 'none'}`,
@@ -533,6 +564,7 @@ function Dashboard() {
             { token: session.token, signal },
           )
       : null,
+    pending,
   )
 
   const dash = dashboardState.state === 'ok' ? dashboardState.data : null
@@ -609,13 +641,7 @@ function Dashboard() {
       <HubSection
         id="teacher-flow"
         title="Marking flow"
-        note={
-          dashboardState.state === 'ok'
-            ? 'Current state counts, not conversion'
-            : dashboardState.state === 'loading'
-              ? 'Reading the engine'
-              : 'Pipeline unavailable'
-        }
+        note={flowNote(dashboardState.state, session.status === 'loading')}
         index={1}
         className="dash-flow-section"
       >

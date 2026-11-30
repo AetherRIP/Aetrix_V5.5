@@ -35,6 +35,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BackendDir = Join-Path $RepoRoot 'backend'
 $WorkDir = Join-Path $env:TEMP 'aetrix-deploy'
 $PublicApi = 'https://arm-free-1.tail06bb75.ts.net'
+$NginxConf = Join-Path $RepoRoot 'deploy\vm\nginx-aetrix.conf'
 
 function Invoke-Ssh {
     param([string]$RemoteCommand)
@@ -106,6 +107,13 @@ function Deploy-Release {
     & scp -q -i $SshKey -o IdentitiesOnly=yes $tar "${VmHost}:/tmp/aetrix-bootstrap/release.tar.gz"
     if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
 
+    # The repository's nginx file is uploaded beside the deploy state so the
+    # activation can diff it against what is actually installed. Uploading the
+    # identity, not just the file, is what makes drift detectable.
+    & scp -q -i $SshKey -o IdentitiesOnly=yes $NginxConf "${VmHost}:/tmp/aetrix-bootstrap/nginx-aetrix.conf"
+    if ($LASTEXITCODE -ne 0) { throw 'scp of nginx-aetrix.conf failed' }
+    Invoke-Ssh 'sudo -n install -d -m 755 /opt/aetrix/deploy && sudo -n install -m 644 -o root -g root /tmp/aetrix-bootstrap/nginx-aetrix.conf /opt/aetrix/deploy/nginx-aetrix.conf'
+
     $remote = Join-Path $WorkDir 'remote-deploy.sh'
     @"
 #!/usr/bin/env bash
@@ -117,6 +125,10 @@ sudo -n /opt/aetrix/deploy/aetrix-deploy.sh activate "`$RID"
 "@ | Set-Content -Encoding utf8 $remote
 
     Send-RemoteScript $remote
+
+    # Activation already refuses a release whose contract or nginx config does
+    # not match; repeat the gate so the operator sees each verdict.
+    Invoke-Ssh 'sudo -n /opt/aetrix/deploy/aetrix-deploy.sh verify'
     Write-Host "deployed $releaseId" -ForegroundColor Green
 }
 
@@ -125,6 +137,7 @@ switch ($Command.ToLower()) {
     'health'   { Invoke-Ssh "curl -sS --max-time 10 $PublicApi/health; echo; curl -sS --max-time 10 $PublicApi/ready; echo" }
     'version'  { Invoke-Ssh "cat /opt/aetrix/deploy/active 2>/dev/null; curl -sS --max-time 10 $PublicApi/version" }
     'releases' { Invoke-Ssh 'sudo -n /opt/aetrix/deploy/aetrix-deploy.sh releases' }
+    'verify'   { Invoke-Ssh 'sudo -n /opt/aetrix/deploy/aetrix-deploy.sh verify' }
     'deploy'   { Deploy-Release }
     'update'   { Deploy-Release }
     'rollback' { Invoke-Ssh 'sudo -n /opt/aetrix/deploy/aetrix-deploy.sh rollback' }

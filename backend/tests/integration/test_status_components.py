@@ -25,11 +25,25 @@ def _component(payload: dict, name: str) -> dict:
 
 
 def _heartbeat(db_session) -> None:
+    """A live worker publishes two rows: the process and its marking loop.
+
+    A process heartbeat alone is deliberately not enough for "available" — that
+    gap is what let a dead marking thread report healthy in production.
+    """
+
+    now = datetime.now(UTC)
     db_session.add(
         ServiceHeartbeat(
             name="worker",
-            last_seen_at=datetime.now(UTC),
+            last_seen_at=now,
             detail={"test": True},
+        )
+    )
+    db_session.add(
+        ServiceHeartbeat(
+            name="worker-loop",
+            last_seen_at=now,
+            detail={"polls": 3, "errors": 0, "current_job": None},
         )
     )
     db_session.commit()

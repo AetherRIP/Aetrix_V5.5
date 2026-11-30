@@ -29,6 +29,7 @@ from .pipeline import (
 )
 from .service import JobService
 from .states import JobState
+from .supervision import LoopSignal
 
 log = get_logger("aetrix.worker")
 
@@ -43,8 +44,12 @@ class JobRunner:
         worker_id: str,
         stop_event: threading.Event | None = None,
         fingerprint_fn: Callable[[], str] | None = None,
+        loop_signal: LoopSignal | None = None,
     ) -> None:
         self._session_factory = session_factory
+        #: The loop's own liveness.  The process heartbeat is written by another
+        #: thread, so it cannot speak for this one.
+        self._loop = loop_signal
         self._pipeline = pipeline
         self._settings = settings
         self.worker_id = worker_id
@@ -87,6 +92,8 @@ class JobRunner:
             #: lapsed from overwriting the work of the worker that replaced it.
             claimed_version = job.record_version
 
+        if self._loop is not None:
+            self._loop.claimed(job_id)
         with log_context(tenant_id=str(tenant_id), job_id=str(job_id)):
             log.info("job claimed", extra={"extra_fields": {"state": state, "attempt": attempts}})
             if recorded_engine and recorded_engine != self._pipeline.name:
@@ -396,11 +403,18 @@ class JobRunner:
         if reaped:
             log.warning("reaped expired leases", extra={"extra_fields": {"count": reaped}})
         while not stop.is_set():
+            if self._loop is not None:
+                self._loop.polled()
             try:
                 processed = self.run_once()
-            except Exception:
+            except Exception as error:
                 log.exception("worker loop error")
+                if self._loop is not None:
+                    self._loop.failed(f"{type(error).__name__}: {error}")
                 processed = None
+            else:
+                if processed is not None and self._loop is not None:
+                    self._loop.settled(processed)
             if self._stale_reason() is not None:
                 log.error(
                     "worker code changed on disk; stopping this worker",

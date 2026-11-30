@@ -33,6 +33,13 @@ from ..db.models import (
     ServiceHeartbeat,
 )
 from ..jobs.states import RUNNABLE_STATES, JobState
+from ..jobs.supervision import (
+    LoopState,
+    QueueAssessment,
+    age_seconds,
+    assessment_from_session,
+    read_loop_state,
+)
 from ..schemas.status import (
     ComponentHealthRead,
     FeatureStatus,
@@ -233,8 +240,66 @@ def _database(session: Session) -> SubsystemStatus:
     return SubsystemStatus(state="ok", summary="PostgreSQL answered a readiness query")
 
 
+def _loop_verdict(
+    loop: LoopState | None,
+    queue: QueueAssessment | None,
+    settings: Settings,
+    now: datetime,
+) -> tuple[bool, str]:
+    """Whether the *marking loop* is working, with the evidence for the answer.
+
+    A process heartbeat says a Python process exists.  This function asks the
+    only question that matters for a queued job: is the loop that claims work
+    still running, and does it hold a live lease if it is not polling?
+    """
+
+    loop_grace = settings.worker.loop_grace_seconds
+    busy = queue is not None and queue.processing > 0
+    if loop is None:
+        if busy:
+            # No loop signal, but a renewed lease proves something is marking.
+            return True, (
+                "The marking loop has not written its own signal, but a live job lease "
+                "shows marking is running; the missing signal is reported."
+            )
+        return False, (
+            "The job-processing loop has never reported a poll, so a heartbeat alone is "
+            "not evidence that a queued job can be claimed."
+        )
+    observed = age_seconds(loop.seen_at, now)
+    if observed is None:
+        return False, "The job-processing loop has no usable timestamp."
+
+    if observed <= loop_grace:
+        text = (
+            f"Marking loop polled {int(observed)}s ago (grace {loop_grace}s, "
+            f"{loop.polls} poll(s))."
+        )
+    elif busy:
+        text = (
+            f"Marking loop last polled {int(observed)}s ago but holds a live job lease, "
+            "so it is working rather than stopped."
+        )
+    else:
+        return False, (
+            f"The marking loop last polled {int(observed)}s ago (grace {loop_grace}s) and "
+            "holds no lease: the process is alive but it is not claiming jobs."
+        )
+
+    if loop.current_job:
+        text += f" Current job {loop.current_job}."
+    if loop.last_completed_at is not None:
+        text += f" Last job settled at {_iso(loop.last_completed_at)}."
+    if loop.errors:
+        text += f" {loop.errors} loop error(s) recorded."
+    return True, text
+
+
 def _worker_observation(
-    session: Session, settings: Settings
+    session: Session,
+    settings: Settings,
+    loop: LoopState | None,
+    queue: QueueAssessment | None,
 ) -> tuple[SubsystemStatus, ServiceHeartbeat | None, bool]:
     """Return the worker's subsystem state, its heartbeat row and whether the
     heartbeat table is missing (which is *not* the same as a stopped worker)."""
@@ -267,22 +332,35 @@ def _worker_observation(
             False,
         )
 
-    age = _age_seconds(row.last_seen_at, datetime.now(UTC))
-    if age <= grace:
+    moment = datetime.now(UTC)
+    age = _age_seconds(row.last_seen_at, moment)
+    loop_live, loop_text = _loop_verdict(loop, queue, settings, moment)
+    detail = f"Last heartbeat {age}s ago; the grace window is {grace}s. {loop_text}"
+    if age > grace:
         return (
             SubsystemStatus(
-                state="ok",
-                summary="The worker process is renewing its heartbeat",
-                detail=f"Last heartbeat {age}s ago; the grace window is {grace}s.",
+                state="unavailable",
+                summary="The worker stopped renewing its heartbeat",
+                detail=detail,
+            ),
+            row,
+            False,
+        )
+    if not loop_live:
+        return (
+            SubsystemStatus(
+                state="unavailable",
+                summary="The worker process is alive but its marking loop is not",
+                detail=detail,
             ),
             row,
             False,
         )
     return (
         SubsystemStatus(
-            state="unavailable",
-            summary="The worker stopped renewing its heartbeat",
-            detail=f"Last heartbeat {age}s ago; the grace window is {grace}s.",
+            state="ok",
+            summary="The worker process and its marking loop are alive",
+            detail=detail,
         ),
         row,
         False,
@@ -471,8 +549,11 @@ def _worker_component(
     row: ServiceHeartbeat | None,
     table_missing: bool,
     jobs: _JobEvidence,
+    loop: LoopState | None,
+    queue: QueueAssessment | None,
 ) -> ComponentHealthRead:
     grace = _grace_seconds(settings)
+    loop_live, loop_text = _loop_verdict(loop, queue, settings, now)
 
     last_failure_at: datetime | None = None
     last_failure: str | None = None
@@ -528,7 +609,10 @@ def _worker_component(
     age = _age_seconds(row.last_seen_at, now)
     fresh = age <= grace
     last_job = jobs.last_job
-    if last_job is not None and last_job.state == JobState.COMPLETED.value:
+    if not loop_live:
+        readiness = "not_ready"
+        pipeline_text = f"Readiness is withheld: {loop_text}"
+    elif last_job is not None and last_job.state == JobState.COMPLETED.value:
         readiness = "ready"
         pipeline_text = "The last job reached COMPLETED."
     elif last_job is not None and last_job.error_code == "PIPELINE_UNAVAILABLE":
@@ -554,18 +638,74 @@ def _worker_component(
     return ComponentHealthRead(
         name="Background worker",
         deployment="deployed",
-        operational="available" if fresh else "unavailable",
+        operational="available" if fresh and loop_live else "unavailable",
         readiness=readiness,
         checked_at=now,
-        last_success_at=_as_utc(row.last_seen_at) if fresh else None,
+        last_success_at=_as_utc(row.last_seen_at) if fresh and loop_live else None,
         last_failure_at=last_failure_at,
         last_failure=last_failure,
         diagnostic=(
-            f"Last heartbeat {age}s ago (grace {grace}s). {job_text} {pipeline_text}"
+            f"Last heartbeat {age}s ago (grace {grace}s). {loop_text} {job_text} "
+            f"{pipeline_text}"
             if fresh
-            else f"Last heartbeat {age}s ago (grace {grace}s): the lease holder is gone and "
-            f"expired leases are reclaimed on the next start. {job_text} {pipeline_text}"
+            else f"Last heartbeat {age}s ago (grace {grace}s): the process is gone and "
+            f"expired leases are reclaimed by the queue watchdog. {loop_text} {job_text} "
+            f"{pipeline_text}"
         ),
+    )
+
+
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "not recorded"
+    total = round(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, remainder = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {remainder:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _watchdog_component(
+    now: datetime, queue: QueueAssessment | None
+) -> ComponentHealthRead:
+    """The queue's own health, separate from the process that watches it.
+
+    Backlog age and expired leases live here so a busy queue can never be read
+    as "everything is fine because the API answered".
+    """
+
+    if queue is None:
+        return ComponentHealthRead(
+            name="Queue watchdog",
+            deployment="unknown",
+            operational="unknown",
+            readiness="unknown",
+            checked_at=now,
+            diagnostic="The queue assessment could not be read from this database.",
+        )
+
+    facts = (
+        f"{queue.runnable} runnable, {queue.processing} processing, "
+        f"{queue.expired_leases} expired lease(s); oldest unclaimed job "
+        f"{_duration(queue.oldest_queued_seconds)}; longest running job "
+        f"{_duration(queue.longest_running_seconds)}; marking loop last polled "
+        f"{_duration(queue.loop_age_seconds)} ago."
+    )
+    healthy = queue.healthy
+    reason_text = (" " + "; ".join(queue.reasons) + ".") if queue.reasons else ""
+    return ComponentHealthRead(
+        name="Queue watchdog",
+        deployment="deployed",
+        operational="available" if healthy else "degraded",
+        readiness="ready" if healthy else "not_ready",
+        checked_at=now,
+        last_success_at=now if healthy else None,
+        last_failure_at=None if healthy else now,
+        last_failure=None if healthy else (queue.summary + reason_text)[:300],
+        diagnostic=f"{queue.summary}. {queue.detail} {facts}{reason_text}",
     )
 
 
@@ -692,10 +832,25 @@ def read_system_status(session: Session, settings: Settings) -> SystemStatusRead
     now = datetime.now(UTC)
     database = _database(session)
     ready = database.state == "ok"
-    worker, worker_row, heartbeat_table_missing = _worker_observation(session, settings)
+    # The loop's own signal is read first; the queue assessment last, so this
+    # read never changes the order of the other evidence queries.  Both are
+    # best-effort: a status page must not become a 500 because one read failed.
+    try:
+        loop_state = read_loop_state(session)
+    except Exception:
+        session.rollback()
+        loop_state = None
     provider_evidence = _provider_evidence(session)
     provider = _provider_observation(settings, provider_evidence)
     job_evidence = _job_evidence(session)
+    try:
+        queue_assessment: QueueAssessment | None = assessment_from_session(session, settings)
+    except Exception:
+        session.rollback()
+        queue_assessment = None
+    worker, worker_row, heartbeat_table_missing = _worker_observation(
+        session, settings, loop_state, queue_assessment
+    )
 
     return SystemStatusRead(
         checked_at=now,
@@ -739,7 +894,10 @@ def read_system_status(session: Session, settings: Settings) -> SystemStatusRead
                 worker_row,
                 heartbeat_table_missing,
                 job_evidence,
+                loop_state,
+                queue_assessment,
             ),
+            _watchdog_component(now, queue_assessment),
             _provider_component(now, settings, provider_evidence),
         ],
         features=_features(worker, provider, _quota_feature(session, settings)),

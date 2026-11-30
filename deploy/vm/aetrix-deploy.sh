@@ -11,6 +11,7 @@
 #   aetrix-deploy.sh activate <release-id> [--no-restart]
 #   aetrix-deploy.sh rollback
 #   aetrix-deploy.sh status
+#   aetrix-deploy.sh verify      (release gate: health, contract, nginx drift)
 #   aetrix-deploy.sh releases
 #
 # Exit codes: 0 success, 1 usage/validation error, 2 health check failed
@@ -27,6 +28,17 @@ WORKER_UNIT=aetrix-worker
 HEALTH_URL=http://127.0.0.1:8000/health
 READY_URL=http://127.0.0.1:8000/ready
 HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-60}
+STATUS_URL=http://127.0.0.1:8000/status
+
+#: The repository copy of the site configuration, uploaded beside the deploy
+#: state. Diffing against it is what makes drift visible instead of silent.
+NGINX_SITE=aetrix
+NGINX_CONF=/etc/nginx/sites-available/$NGINX_SITE.conf
+NGINX_ENABLED=/etc/nginx/sites-enabled/$NGINX_SITE.conf
+NGINX_CANONICAL=$STATE/nginx-aetrix.conf
+#: A manual intake can spend minutes reading an image-only scheme, and a whole
+#: paper can run for longer still. The proxy must outlast that work.
+EXPECTED_PROXY_READ_TIMEOUT=${EXPECTED_PROXY_READ_TIMEOUT:-900}
 
 log() { printf '[aetrix-deploy] %s\n' "$*"; }
 die() { printf '[aetrix-deploy] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -59,6 +71,85 @@ wait_healthy() {
     sleep 3
   done
   return 1
+}
+
+sync_nginx_config() {
+  # The repository is the source of truth. A deployed file that differs is
+  # replaced, but only after nginx accepts it: a bad config must never be able
+  # to take the site down during a release.
+  if ! command -v nginx >/dev/null 2>&1; then
+    log "nginx: not installed on this host; skipping configuration sync"
+    return 0
+  fi
+  [ -f "$NGINX_CANONICAL" ] || die "no canonical nginx config at $NGINX_CANONICAL; upload deploy/vm/nginx-aetrix.conf before activating"
+  if ! cmp -s "$NGINX_CANONICAL" "$NGINX_CONF"; then
+    log "nginx: deployed config differs from the repository copy; installing it"
+    install -m 644 -o root -g root "$NGINX_CANONICAL" "$NGINX_CONF"
+  fi
+  ln -sfn "$NGINX_CONF" "$NGINX_ENABLED"
+  nginx -t || die "nginx -t rejected the configuration; activation aborted and nothing was restarted"
+  systemctl reload nginx
+  log "nginx: configuration matches the repository and reloaded"
+}
+
+verify_nginx_config() {
+  local failures=0 effective
+  if ! command -v nginx >/dev/null 2>&1; then
+    log "nginx: not installed; nothing to verify"
+    return 0
+  fi
+  if ! cmp -s "$NGINX_CANONICAL" "$NGINX_CONF" 2>/dev/null; then
+    log "nginx DRIFT: $NGINX_CONF does not match $NGINX_CANONICAL"
+    failures=1
+  fi
+  if ! nginx -t >/dev/null 2>&1; then
+    log "nginx DRIFT: nginx -t rejects the effective configuration"
+    failures=1
+  fi
+  # The effective config is what actually serves requests: a file can match the
+  # repository while an included snippet overrides it.
+  effective=$(nginx -T 2>/dev/null || true)
+  if ! grep -q "proxy_read_timeout ${EXPECTED_PROXY_READ_TIMEOUT}s;" <<<"$effective"; then
+    log "nginx DRIFT: effective proxy_read_timeout is not ${EXPECTED_PROXY_READ_TIMEOUT}s"
+    grep -n "proxy_read_timeout" <<<"$effective" | head -5 || true
+    failures=1
+  fi
+  if ! grep -q "proxy_send_timeout ${EXPECTED_PROXY_READ_TIMEOUT}s;" <<<"$effective"; then
+    log "nginx DRIFT: effective proxy_send_timeout is not ${EXPECTED_PROXY_READ_TIMEOUT}s"
+    failures=1
+  fi
+  if [ "$failures" -eq 0 ]; then
+    log "nginx: effective configuration matches the repository"
+  fi
+  return "$failures"
+}
+
+verify_contract() {
+  # The API the frontend talks to must be the release that was just activated,
+  # and it must still carry every field the dashboard reads. HTTP 200 alone does
+  # not prove either.
+  local expected observed
+  expected=$("$CURRENT/.venv/bin/python" -c 'from app import __version__; print(__version__)' 2>/dev/null || true)
+  [ -n "$expected" ] || { log "contract: cannot read the release version"; return 1; }
+  observed=$(curl -sS --max-time 5 "$STATUS_URL" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", ""))' 2>/dev/null || true)
+  if [ "$observed" != "$expected" ]; then
+    log "contract: /status reports '$observed' but the release is '$expected'"
+    return 1
+  fi
+  if ! curl -sS --max-time 5 "$STATUS_URL" 2>/dev/null | python3 -c '
+import json, sys
+
+data = json.load(sys.stdin)
+required = ("api", "engine", "readiness", "database", "worker", "provider", "components", "features")
+missing = [key for key in required if key not in data]
+if missing:
+    print("contract: /status is missing " + ", ".join(missing))
+    raise SystemExit(1)
+'; then
+    return 1
+  fi
+  log "contract: /status matches release $expected and every key the frontend reads"
 }
 
 restart_services() {
@@ -117,6 +208,10 @@ cmd_activate() {
     echo "$previous" > "$STATE/previous"
   fi
 
+  # Validate and install the proxy configuration before anything moves: a bad
+  # file aborts here, while the previous release is still serving.
+  sync_nginx_config
+
   point_current "$rid"
   if [ "$restart" = "--no-restart" ]; then
     log "symlink switched; services not restarted"
@@ -124,13 +219,13 @@ cmd_activate() {
   fi
 
   restart_services
-  if wait_healthy; then
+  if wait_healthy && verify_contract && verify_nginx_config; then
     echo "$rid" > "$STATE/active"
     log "activated $rid"
     return 0
   fi
 
-  log "health check failed for $rid"
+  log "release gate failed for $rid (health, contract, or nginx drift)"
   journalctl -u "$API_UNIT" -n 40 --no-pager || true
   if [ -n "$previous" ] && [ "$previous" != "$rid" ]; then
     log "rolling back to $previous"
@@ -177,7 +272,26 @@ cmd_status() {
   echo "worker    : $(systemctl is-active aetrix-worker 2>/dev/null || true) / $(systemctl is-enabled aetrix-worker 2>/dev/null || true)"
   echo "funnel    : $(tailscale funnel status 2>/dev/null | head -3 | tr '\n' ' ')"
   echo -n "health    : "; health || true
+  echo -n "nginx     : "; verify_nginx_config || true
   echo "disk      : $(df -h /opt/aetrix | tail -1 | awk '{print $4" free of "$2}')"
+}
+
+cmd_verify() {
+  # The release gate. Every step prints its own verdict and the exit status is
+  # non-zero when any of them fails, so a deploy cannot report healthy while a
+  # component is silent.
+  local code=0
+  echo "release   : $(current_release)"
+  echo -n "health    : "; health || code=1
+  echo -n "worker    : "; systemctl is-active "$WORKER_UNIT" || code=1
+  verify_contract || code=1
+  verify_nginx_config || code=1
+  if [ "$code" -eq 0 ]; then
+    log "release gate: PASS"
+  else
+    log "release gate: FAIL"
+  fi
+  return "$code"
 }
 
 cmd_releases() {
@@ -195,6 +309,7 @@ case "${1:-}" in
   activate) shift; cmd_activate "$@" ;;
   rollback) cmd_rollback ;;
   status)   cmd_status ;;
+  verify)   cmd_verify ;;
   releases) cmd_releases ;;
   *) sed -n '2,20p' "$0"; exit 1 ;;
 esac
