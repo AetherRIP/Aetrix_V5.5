@@ -10,7 +10,7 @@ it is labelled as an estimate.
 
 The new engine could not correct the paper, because the Gemini API refused every
 request made today — including a 1.8-second text-only probe that carries no
-document at all. 16 provider requests were attempted, **0 succeeded**, across
+document at all. 17 provider requests were attempted, **0 succeeded**, across
 three routed primary models. The last successful provider call on this host was
 2026-11-30T19:11:08Z, more than 22 hours before the run.
 
@@ -30,7 +30,7 @@ new results to compare.
 | Scheme transcription / blueprint / mapping / marking | **blocked** — provider 503 | §F, §G |
 | Assignment + submission records | **not created** — intake refused before committing a job | §F |
 | Old-vs-new comparison | **not possible** | §H |
-| Provider requests | **16 attempted, 0 successful** | §G |
+| Provider requests | **17 attempted, 0 successful** | §G |
 
 ## C. Test material, as actually supplied
 
@@ -161,9 +161,9 @@ evidence of cross-group routing, and no secondary model was ever called.
 
 | Evidence | Value |
 |---|---|
-| Provider attempts today | **16** |
+| Provider attempts today | **17** |
 | Successful today | **0** |
-| Failures today | 16 |
+| Failures today | 17 |
 | Last success on this host | 2026-11-30T19:11:08Z |
 | Failure categories | `provider_server` (HTTP 503), one `network` timeout |
 | Provider message | *"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."* |
@@ -182,7 +182,8 @@ recommendation: Google returned a server error. The credential was not judged;
                 retry shortly.
 ```
 
-Two conclusions follow directly. The failure is **not payload-related**: a
+A second probe at 18:10:32Z returned the same 503 `UNAVAILABLE` (2279 ms), so
+nothing had changed ten minutes later. Two conclusions follow directly. The failure is **not payload-related**: a
 1.8-second text request fails exactly as the 21-page vision batch does. And the
 failure is **not a credential judgement**: Google reached the provider and refused
 on its side. Egress from the host is healthy — `generativelanguage.googleapis.com`
@@ -228,9 +229,9 @@ mark-scheme reading.
 | Cap authorized | 70 |
 | Attempt 1 (2 engine attempts × up to 3 models) | 8 |
 | Attempt 2 | 4 |
-| Model probe (§G) | 1 |
+| Model probes (§G) | 2 — 18:04:48Z and 18:10:32Z, both 503 |
 | Other fleet attempts earlier today | 3 |
-| **Total attempted today** | **16** |
+| **Total attempted today** | **17** |
 | **Successful** | **0** |
 
 Credential pool: `user-downloads-pool`, 15 registered keys, all reported HEALTHY,
@@ -261,7 +262,7 @@ No historical record was modified, cancelled or reused. No migration ran. No
 grades were published. No result was released. No correction-engine acceptance,
 evidence or validation rule was weakened — the OCR wiring added a source of page
 text and withholds low-confidence readings; it loosened nothing. No file was
-substituted or altered. No provider quota was spent on a fabricated success: 16
+substituted or altered. No provider quota was spent on a fabricated success: 17
 requests were attempted, none returned a usable response, and the report says so.
 
 Change made for this mission and deployed: `backend/app/correction/aetrix/pipeline.py`
