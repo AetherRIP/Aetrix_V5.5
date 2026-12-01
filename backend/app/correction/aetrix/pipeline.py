@@ -99,6 +99,7 @@ from .. import (
     evidence_support,
     examination,
     independent_math,
+    ocr,
     page_coverage,
     page_images,
     paper_extraction,
@@ -5438,6 +5439,7 @@ class AetrixPipeline(CorrectionPipeline):
         session: Session,
         current: CorrectionJob,
         criteria: list[Any],
+        storage: Storage,
     ) -> tuple[
         paper_extraction.PaperExtraction | None,
         paper_extraction.SchemeGrounding | None,
@@ -5446,10 +5448,11 @@ class AetrixPipeline(CorrectionPipeline):
         """Read the paper and scheme documents' own text, or report why not.
 
         The blueprint names the exam; the documents attached to that exam are the
-        sources this comparison reads.  Only the page text ingestion already
-        stored is used — no provider, no image, no storage download.  A missing
-        question paper returns ``None`` so the caller keeps the structural
-        comparison instead of inventing a paper side.
+        sources this comparison reads.  The text ingestion stored is used where
+        the PDF carried it; a page that carried none is read by the local OCR
+        engine, which calls no provider but does read the stored page image.  A
+        missing question paper returns ``None`` so the caller keeps the
+        structural comparison instead of inventing a paper side.
         """
 
         blueprint = session.get(ExamBlueprintVersion, current.blueprint_version_id)
@@ -5487,15 +5490,16 @@ class AetrixPipeline(CorrectionPipeline):
                 .where(DocumentPage.document_id == document.id)
                 .order_by(DocumentPage.page_index)
             )
-            return [
-                paper_extraction.SourcePage(
-                    page_index=int(page.page_index),
-                    text=page.text_excerpt,
-                    page_id=str(page.id),
-                    printed_page_number=page.printed_page_number,
-                )
-                for page in rows
-            ]
+            pages: list[paper_extraction.SourcePage] = []
+            reader: ocr.OcrEngine | None = None
+            # Constructing the engine loads its models, so it is built once for
+            # the document and reused; a document that is all text never builds
+            # one at all.
+            for page in rows:
+                if not (page.text_excerpt or "").strip() and reader is None:
+                    reader = ocr.default_engine()
+                pages.append(self._source_page(page, storage, reader))
+            return pages
 
         extraction = paper_extraction.extract(
             _pages(paper_document),
@@ -5514,6 +5518,63 @@ class AetrixPipeline(CorrectionPipeline):
         )
         grounding = paper_extraction.ground_scheme(scheme_pages, criteria)
         return extraction, grounding, scheme
+
+    def _source_page(
+        self,
+        page: DocumentPage,
+        storage: Storage,
+        engine: ocr.OcrEngine | None = None,
+    ) -> paper_extraction.SourcePage:
+        """One stored page, as the comparison readers see it.
+
+        A page whose PDF carried a text layer is read from that text.  A page
+        that carried none — a scan — is read locally by OCR, and the text keeps
+        its provenance, so a report can say an OCR read was compared rather than
+        presenting it as embedded text.  Untrusted OCR text is withheld by
+        ``to_source_page``, which leaves the page ``NO_TEXT_LAYER`` and the
+        comparison ``UNVERIFIABLE`` instead of comparing a guess.
+        """
+
+        embedded = page.text_excerpt
+        if (embedded or "").strip():
+            return paper_extraction.SourcePage(
+                page_index=int(page.page_index),
+                text=embedded,
+                page_id=str(page.id),
+                printed_page_number=page.printed_page_number,
+            )
+
+        try:
+            image = storage.read(page.storage_key)
+        except StorageError as error:
+            # A purged or missing page is a fact about this document, not a
+            # reason to fail a job: the page is compared as textless.
+            logger.warning(
+                "page %s of document %s has no stored image (%s); keeping it textless",
+                page.page_index,
+                page.document_id,
+                error,
+            )
+            return paper_extraction.SourcePage(
+                page_index=int(page.page_index),
+                text=None,
+                page_id=str(page.id),
+                printed_page_number=page.printed_page_number,
+            )
+
+        reading = ocr.transcribe(image, int(page.page_index), engine=engine)
+        if not reading.trusted:
+            logger.info(
+                "page %s of document %s read by OCR as %s (confidence %s)",
+                page.page_index,
+                page.document_id,
+                reading.status,
+                reading.confidence,
+            )
+        return reading.to_source_page(
+            page_id=str(page.id),
+            printed_page_number=page.printed_page_number,
+        )
 
     def _reconcile(
         self,
@@ -5544,7 +5605,7 @@ class AetrixPipeline(CorrectionPipeline):
             session.commit()
             return None
         extraction, grounding, scheme = self._source_documents(
-            session, current, criteria
+            session, current, criteria, working.storage
         )
         if extraction is None or grounding is None:
             # No question-paper document is attached to this exam, so only the
@@ -5778,6 +5839,7 @@ class AetrixPipeline(CorrectionPipeline):
             session,
             current,
             [item for group in working.criteria_by_question.values() for item in group],
+            working.storage,
         )
         paper_hash = paper.content_hash if paper is not None else None
 
