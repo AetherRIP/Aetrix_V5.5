@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import uuid
 
+from app.core.config import get_settings
 from app.db.models import ExamBlueprintVersion, ProviderUsage
+from app.prompts.registry import PromptRegistry
 from app.providers.base import TokenUsage
 from sqlalchemy import func, select
 
-from tests.support import FakeProvider, make_image_pdf, make_pdf
+from tests.support import FakeProvider, make_image_pdf, make_pdf, run_extraction_job
 
 
 def _upload_pdf(client, headers, path: str, data: bytes, mime: str = "application/pdf"):
@@ -82,8 +85,35 @@ def test_page_mapping_uses_approved_blueprint_and_visible_fallback(
     assert fake.requests
 
 
+def _start_extraction(client, headers, exam_id, version_id: str, *, idempotency_key=None):
+    """Start a blueprint extraction and require the durable contract."""
+
+    body: dict[str, str] = {"scheme_version_id": version_id}
+    if idempotency_key is not None:
+        body["idempotency_key"] = idempotency_key
+    response = client.post(
+        f"/api/v1/exams/{exam_id}/blueprint/extractions", headers=headers, json=body
+    )
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    assert accepted["status"] == "ACCEPTED"
+    return accepted
+
+
+def _job(client, headers, job_id: str) -> dict:
+    response = client.get(f"/api/v1/extraction-jobs/{job_id}", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _run_worker(client, session_factory, text: str) -> FakeProvider:
+    provider = FakeProvider(text)
+    run_extraction_job(session_factory, client.app.state.settings, provider)
+    return provider
+
+
 def test_scheme_extraction_creates_only_a_draft_and_records_prompt_version(
-    client, paper, identity, auth_headers, provider_credential, db_session
+    client, session_factory, paper, identity, auth_headers, provider_credential, db_session
 ) -> None:
     headers = auth_headers(identity.user_a)
     structure = {
@@ -112,26 +142,57 @@ def test_scheme_extraction_creates_only_a_draft_and_records_prompt_version(
     )
     assert approved_scheme.status_code == 200, approved_scheme.text
 
-    client.app.state.provider = FakeProvider(json.dumps(structure))
-    extracted = client.post(
-        f"/api/v1/exams/{paper.exam.id}/blueprint/extractions",
-        headers=headers,
-        json={"scheme_version_id": version_id},
+    accepted = _start_extraction(client, headers, paper.exam.id, version_id)
+    assert accepted["created"] is True
+    queued = accepted["job"]
+    assert queued["state"] == "QUEUED"
+    assert queued["extraction_type"] == "BLUEPRINT"
+    assert queued["prompt_id"] == "blueprint_extraction"
+    assert queued["batch_count"] == 0
+    assert queued["result_blueprint_version_id"] is None
+
+    # A double click returns the job already queued instead of paying twice.
+    repeated = _start_extraction(client, headers, paper.exam.id, version_id)
+    assert repeated["created"] is False
+    assert repeated["job"]["id"] == queued["id"]
+
+    _run_worker(client, session_factory, json.dumps(structure))
+
+    job = _job(client, headers, queued["id"])
+    assert job["state"] == "SUCCEEDED", job
+    assert job["batch_count"] == 1
+    assert job["completed_batches"] == 1
+    assert job["result_summary"]["kind"] == "BLUEPRINT"
+    assert job["result_summary"]["total_marks"] == 2
+    assert job["result_blueprint_version_id"] is not None
+
+    prompt = PromptRegistry(get_settings().provider.prompt_root).load(
+        "blueprint_extraction"
     )
-    assert extracted.status_code == 200, extracted.text
-    body = extracted.json()
-    assert body["blueprint"]["status"] == "DRAFT"
-    assert body["blueprint"]["source"] == "EXTRACTED"
-    assert body["provider"]["prompt_id"] == "blueprint_extraction"
-    assert body["provider"]["prompt_version"] == 1
-    assert body["provider"]["input_tokens"] == 100
+    assert job["prompt_version"] == prompt.version
+    assert job["prompt_hash"] == prompt.content_hash
+    batch = job["batches"][0]
+    assert batch["state"] == "SUCCEEDED"
+    assert batch["prompt_version"] == prompt.version
+    assert batch["input_tokens"] == 100
+    assert batch["usage_id"] is not None
 
     usage = db_session.scalar(
-        select(ProviderUsage).where(ProviderUsage.id == body["provider"]["usage_id"])
+        select(ProviderUsage).where(ProviderUsage.id == batch["usage_id"])
     )
     assert usage is not None
     assert usage.prompt_version_id is not None
     assert usage.success is True
+    assert usage.input_tokens == 100
+
+    db_session.expire_all()
+    blueprint = db_session.get(
+        ExamBlueprintVersion, uuid.UUID(job["result_blueprint_version_id"])
+    )
+    assert blueprint is not None
+    assert blueprint.status == "DRAFT"
+    assert blueprint.source == "EXTRACTED"
+    assert blueprint.structure["total_marks"] == 2
 
     approved = client.put(
         f"/api/v1/exams/{paper.exam.id}/blueprint",
@@ -142,20 +203,24 @@ def test_scheme_extraction_creates_only_a_draft_and_records_prompt_version(
     assert approved.json()["status"] == "APPROVED"
 
     count_before = db_session.scalar(select(func.count()).select_from(ExamBlueprintVersion))
-    client.app.state.provider = FakeProvider(json.dumps({"questions": [], "total_marks": 999}))
-    invalid = client.post(
-        f"/api/v1/exams/{paper.exam.id}/blueprint/extractions",
-        headers=headers,
-        json={"scheme_version_id": version_id},
+    invalid = _start_extraction(
+        client, headers, paper.exam.id, version_id, idempotency_key="invalid-blueprint"
     )
-    assert invalid.status_code == 422
-    assert invalid.json()["error"]["code"] == "EXTRACTION_INVALID"
+    _run_worker(
+        client, session_factory, json.dumps({"questions": [], "total_marks": 999})
+    )
+    failed = _job(client, headers, invalid["job"]["id"])
+    assert failed["state"] == "FAILED"
+    assert failed["error_code"] == "EXTRACTION_INVALID"
+    assert failed["result_summary"] == {}
+    assert failed["result_blueprint_version_id"] is None
+    db_session.expire_all()
     count_after = db_session.scalar(select(func.count()).select_from(ExamBlueprintVersion))
     assert count_after == count_before
 
 
 def test_scheme_extraction_accepts_prose_and_fenced_json(
-    client, paper, identity, auth_headers, provider_credential
+    client, session_factory, paper, identity, auth_headers, provider_credential, db_session
 ) -> None:
     headers = auth_headers(identity.user_a)
     structure = {
@@ -189,23 +254,28 @@ def test_scheme_extraction_accepts_prose_and_fenced_json(
         + json.dumps(structure)
         + "\n```\nEnd of result."
     )
-    client.app.state.provider = FakeProvider(fenced)
-    extracted = client.post(
-        f"/api/v1/exams/{paper.exam.id}/blueprint/extractions",
-        headers=headers,
-        json={"scheme_version_id": version_id},
-    )
-    assert extracted.status_code == 200, extracted.text
-    body = extracted.json()["blueprint"]
-    assert body["status"] == "DRAFT"
-    assert body["structure"]["total_marks"] == 3
-    assert body["structure"]["questions"][0]["max_marks"] == 3
+    accepted = _start_extraction(client, headers, paper.exam.id, version_id)
+    _run_worker(client, session_factory, fenced)
 
-    client.app.state.provider = FakeProvider("Here is the JSON requested")
-    malformed = client.post(
-        f"/api/v1/exams/{paper.exam.id}/blueprint/extractions",
-        headers=headers,
-        json={"scheme_version_id": version_id},
+    job = _job(client, headers, accepted["job"]["id"])
+    assert job["state"] == "SUCCEEDED", job
+    db_session.expire_all()
+    blueprint = db_session.get(
+        ExamBlueprintVersion, uuid.UUID(job["result_blueprint_version_id"])
     )
-    assert malformed.status_code == 422
-    assert malformed.json()["error"]["code"] == "EXTRACTION_INVALID"
+    assert blueprint is not None
+    assert blueprint.status == "DRAFT"
+    assert blueprint.structure["total_marks"] == 3
+    assert blueprint.structure["questions"][0]["max_marks"] == 3
+
+    # The same document and prompt would dedupe onto the finished job, so the
+    # refusal is asked for under its own key.
+    malformed = _start_extraction(
+        client, headers, paper.exam.id, version_id, idempotency_key="malformed-prose"
+    )
+    _run_worker(client, session_factory, "Here is the JSON requested")
+
+    failed = _job(client, headers, malformed["job"]["id"])
+    assert failed["state"] == "FAILED"
+    assert failed["error_code"] == "EXTRACTION_INVALID"
+    assert failed["result_blueprint_version_id"] is None

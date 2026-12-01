@@ -25,11 +25,21 @@ export function ClassStaff({
   workspace,
   token,
   notify,
+  readable,
 }: {
   allocation: Allocation
   workspace: WorkspaceTarget
   token: string | null
   notify: (tone: 'ok' | 'error', message: string) => void
+  /**
+   * Whether the signed-in account belongs to the workspace this class sits in.
+   *
+   * The classroom routes are scoped to the caller's own workspace, so a
+   * platform view of another workspace's class can only ever receive 404.  The
+   * caller tells this component not to ask, rather than repeating a request
+   * whose answer is already known.
+   */
+  readable: boolean
 }) {
   const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
   const [rows, setRows] = useState<ClassroomClassAssignment[]>([])
@@ -40,7 +50,7 @@ export function ClassStaff({
   const [busy, setBusy] = useState<string | null>(null)
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token || !readable) {
       setState('unavailable')
       return
     }
@@ -60,7 +70,7 @@ export function ClassStaff({
     }
     setState('error')
     setReason(result.reason)
-  }, [token, workspace.id, allocation.course_id])
+  }, [token, readable, workspace.id, allocation.course_id])
 
   useEffect(() => {
     void load()

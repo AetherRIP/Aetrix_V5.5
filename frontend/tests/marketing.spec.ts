@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { waitForHydration } from './support/hydration'
 
 const WIDTHS = [360, 768, 1024, 1440, 1920]
 
@@ -30,6 +31,7 @@ async function open(
       await page.emulateMedia({ reducedMotion })
       const response = await page.goto(path, { waitUntil: 'load' })
       expect(response?.status()).toBe(200)
+      await waitForHydration(page)
       return page
     } catch (error) {
       lastError = error

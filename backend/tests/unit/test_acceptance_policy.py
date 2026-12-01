@@ -215,3 +215,22 @@ def test_a_concern_wins_over_a_confident_award() -> None:
         )
         is ProcessingState.NEEDS_REVIEW
     )
+
+
+# -- the examination stage's definite findings are hard stops ----------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "MARKING_POLICY_VIOLATION",
+        "SCHEME_MATHEMATICAL_DISCREPANCY",
+        "SCHEME_RECONCILIATION_BLOCKED",
+    ],
+)
+def test_an_examination_finding_is_a_hard_stop_at_high_confidence(code: str) -> None:
+    decision = acceptance.evaluate(0.99, [_concern(code)])
+
+    assert decision.classification == acceptance.HUMAN_REVIEW
+    assert decision.accepted is False
+    assert decision.hard_stops == (code,)

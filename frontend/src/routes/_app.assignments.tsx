@@ -1,347 +1,284 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { DataState } from '../components/app/DataState'
 import { Panel } from '../components/app/PageBlocks'
-import { StatePanel } from '../components/app/StatePanel'
+import { StatePanel, StatusChip } from '../components/app/StatePanel'
+import {
+  AssignmentStatusChip,
+  Breadcrumbs,
+  count,
+  formatDay,
+} from '../components/assignment/AssignmentBits'
 import { useEngineSession } from '../lib/api/session'
 import { useResource } from '../lib/api/useResource'
-import type { Assignment, Blueprint, Exam, SchemeVersion } from '../lib/api/types'
 import { workspaceCourses, type TeacherCourse } from '../lib/api/classroom'
-import { assignmentService, examService } from '../lib/services'
+import type { AssignmentListPage } from '../lib/api/types'
+import { assignmentControlService } from '../lib/services'
 
 export const Route = createFileRoute('/_app/assignments')({
-  component: Assignments,
+  component: AllAssignments,
 })
 
-function Assignments() {
+const PAGE = 25
+
+const STATUSES = [
+  { id: '', label: 'Any status' },
+  { id: 'DRAFT', label: 'Draft' },
+  { id: 'PUBLISHED', label: 'Published' },
+  { id: 'CLOSED', label: 'Closed' },
+  { id: 'ARCHIVED', label: 'Archived' },
+] as const
+
+type Focus = 'all' | 'review' | 'failed' | 'not_queued' | 'automated'
+
+const FOCUS: readonly { id: Focus; label: string }[] = [
+  { id: 'all', label: 'Everything' },
+  { id: 'review', label: 'Review required' },
+  { id: 'failed', label: 'Failed' },
+  { id: 'not_queued', label: 'Not queued' },
+  { id: 'automated', label: 'Automation on' },
+]
+
+/**
+ * Every assignment this account may see.
+ *
+ * The engine answers with the assignments of the caller's own classes: a class
+ * an account is not assigned to is absent from the response, not hidden by this
+ * table.  The extra filters read the same response, so no additional request is
+ * made for them.
+ */
+function AllAssignments() {
   const session = useEngineSession()
-  const [list, reloadList] = useResource<Assignment[]>(
-    session.tenantId ?? 'none',
-    session.tenantId
-      ? (signal) => assignmentService.list(session.tenantId!, { token: session.token, signal })
-      : null,
-  )
-  const [exams, reloadExams] = useResource<Exam[]>(
-    'exams',
-    session.token ? (signal) => examService.list({ token: session.token, signal }) : null,
-  )
-
-  // A class is chosen before anything else: an assignment belongs to one
-  // Classroom course, and the engine refuses one that names no class.
-  const [courses] = useResource<TeacherCourse[]>(
-    `assignment-classes:${session.tenantId ?? 'none'}:${session.token ?? 'anonymous'}`,
-    session.token && session.tenantId
-      ? (signal) => workspaceCourses(session.tenantId!, { token: session.token, signal })
-      : null,
-  )
-
-  const [examTitle, setExamTitle] = useState('')
+  const tenantId = session.tenantId
+  const token = session.token
   const [courseId, setCourseId] = useState('')
-  const [examId, setExamId] = useState('')
-  const [name, setName] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
+  const [status, setStatus] = useState('')
+  const [focus, setFocus] = useState<Focus>('all')
+  const [limit, setLimit] = useState(PAGE)
 
-  const [blueprint] = useResource<Blueprint>(
-    examId,
-    examId && session.token
-      ? (signal) => examService.blueprint(examId, { token: session.token, signal })
-      : null,
-  )
-  const [schemes] = useResource<SchemeVersion[]>(
-    examId,
-    examId && session.token
-      ? (signal) => examService.schemeVersions(examId, { token: session.token, signal })
+  const [courses] = useResource<TeacherCourse[]>(
+    `assignment-classes:${tenantId ?? 'none'}:${token ?? 'anonymous'}`,
+    token && tenantId
+      ? (signal) => workspaceCourses(tenantId, { token, signal })
       : null,
   )
 
-  // Reviewers may upload schemes and scripts but hold no exam authority, so
-  // they get the upload paths without forms the engine would refuse.
-  const canManageExams = session.capabilities.includes('manage_exams')
+  const [list, reload] = useResource<AssignmentListPage>(
+    `all-assignments:${tenantId ?? 'none'}:${courseId}:${status}:${limit}:${token ?? 'anonymous'}`,
+    token && tenantId
+      ? (signal) =>
+          assignmentControlService.list(
+            tenantId,
+            {
+              course_id: courseId || undefined,
+              status: status || undefined,
+              limit,
+            },
+            { token, signal },
+          )
+      : null,
+  )
 
-  const approvedScheme =
-    schemes.state === 'ok' ? schemes.data.find((version) => version.status === 'APPROVED') : undefined
-  const approvedBlueprint = blueprint.state === 'ok' && blueprint.data.status === 'APPROVED'
-
-  async function createExam(event: React.FormEvent) {
-    event.preventDefault()
-    if (!examTitle.trim() || !session.token) return
-    setBusy(true)
-    setMessage(null)
-    const result = await examService.create({ title: examTitle.trim() }, { token: session.token })
-    setBusy(false)
-    if (result.status === 'ok') {
-      setExamTitle('')
-      setExamId(result.data.id)
-      reloadExams()
-    } else {
-      setMessage(result.reason)
-    }
-  }
-
-  async function createAssignment(event: React.FormEvent) {
-    event.preventDefault()
-    if (!session.token || !courseId || !examId || !name.trim()) return
-    if (blueprint.state !== 'ok' || !approvedBlueprint || !approvedScheme) {
-      setMessage('An approved blueprint and an approved mark scheme are both required.')
-      return
-    }
-    setBusy(true)
-    setMessage(null)
-    const result = await assignmentService.create(
-      {
-        exam_id: examId,
-        blueprint_version_id: blueprint.data.id,
-        scheme_version_id: approvedScheme.id,
-        name: name.trim(),
-        course_id: courseId,
-      },
-      { token: session.token },
-    )
-    setBusy(false)
-    if (result.status === 'ok') {
-      setName('')
-      reloadList()
-    } else {
-      setMessage(result.reason)
-    }
-  }
+  const items = list.state === 'ok' ? list.data.items : []
+  const visible = useMemo(() => {
+    if (focus === 'all') return items
+    if (focus === 'review') return items.filter((row) => row.metrics.awaiting_review > 0)
+    if (focus === 'failed') return items.filter((row) => row.metrics.failed > 0)
+    if (focus === 'not_queued') return items.filter((row) => row.metrics.not_queued > 0)
+    return items.filter((row) => row.automation.enabled)
+  }, [items, focus])
 
   return (
     <div className="app-stack">
-      {session.status !== 'ready' ? (
-        <StatePanel
-          tone={session.status === 'loading' ? 'wip' : 'error'}
-          title={
-            session.status === 'loading'
-              ? 'Reading account capabilities'
-              : 'The engine did not return account capabilities'
-          }
-          capability="GET /api/v1/me"
-        >
-          <p>
-            {session.status === 'loading'
-              ? 'The assignment controls appear once the engine confirms what this account may do.'
-              : session.reason ??
-                'Upload and assignment controls are withheld until the engine confirms this account’s capabilities.'}
-          </p>
-          <div className="app-inline-actions">
-            <button
-              type="button"
-              className="btn btn--small btn--outline"
-              onClick={session.reload}
-              disabled={session.status === 'loading'}
-            >
-              Retry session
-            </button>
-          </div>
-        </StatePanel>
-      ) : canManageExams ? (
-      <Panel title="New assignment" note="Needs an approved blueprint and scheme">
-        <form className="app-form" onSubmit={createAssignment}>
-          <div className="app-form__row">
-            <label className="app-form__label" htmlFor="assignment-class">
-              Class
-            </label>
+      <Breadcrumbs items={[{ label: 'Assignments' }]} />
+
+      <Panel title="All assignments" note="Across the classes you may access">
+        <p className="app-card__body">
+          This list is a convenience, not the place work is managed: open an assignment to reach
+          its control centre, or start from its class. Assignments in classes you are not assigned
+          to are not returned by the engine.
+        </p>
+        <div className="app-filterbar" role="group" aria-label="Assignment filters">
+          <label className="app-filter__field">
+            <span className="app-form__label">Class</span>
             <select
-              id="assignment-class"
               className="app-input"
               value={courseId}
-              onChange={(event) => setCourseId(event.target.value)}
-              required
+              onChange={(event) => {
+                setCourseId(event.target.value)
+                setLimit(PAGE)
+              }}
             >
-              <option value="">Select a class…</option>
+              <option value="">Any class</option>
               {courses.state === 'ok'
                 ? courses.data.map((course) => (
-                    <option key={course.allocation_id} value={course.course_id}>
+                    <option key={course.course_id} value={course.course_id}>
                       {course.name}
                       {course.section ? ` · ${course.section}` : ''}
                     </option>
                   ))
                 : null}
             </select>
-            {courses.state === 'ok' && courses.data.length === 0 ? (
-              <p className="app-hint">
-                No class is allocated to this workspace. Only a platform administrator can
-                allocate a Classroom course; an assignment cannot be created without one.
-              </p>
-            ) : null}
-            {courses.state === 'error' || courses.state === 'unavailable' ? (
-              <p className="app-hint">{courses.reason}</p>
-            ) : null}
-          </div>
-
-          <div className="app-form__row">
-            <label className="app-form__label" htmlFor="assignment-exam">
-              Exam
-            </label>
+          </label>
+          <label className="app-filter__field">
+            <span className="app-form__label">Status</span>
             <select
-              id="assignment-exam"
               className="app-input"
-              value={examId}
-              onChange={(event) => setExamId(event.target.value)}
-              required
+              value={status}
+              onChange={(event) => {
+                setStatus(event.target.value)
+                setLimit(PAGE)
+              }}
             >
-              <option value="">Select an exam…</option>
-              {exams.state === 'ok'
-                ? exams.data.map((exam) => (
-                    <option key={exam.id} value={exam.id}>
-                      {exam.title}
-                    </option>
-                  ))
-                : null}
+              {STATUSES.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.label}
+                </option>
+              ))}
             </select>
-            {exams.state === 'ok' && exams.data.length === 0 ? (
-              <p className="app-hint">
-                No exams yet. Create one below, then upload its scheme and extract a blueprint
-                from the assignment record.
-              </p>
-            ) : null}
+          </label>
+          <div className="app-filterbar__chips">
+            {FOCUS.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                className={focus === entry.id ? 'app-filter is-active' : 'app-filter'}
+                aria-pressed={focus === entry.id}
+                onClick={() => setFocus(entry.id)}
+              >
+                {entry.label}
+              </button>
+            ))}
           </div>
-
-          {examId ? (
-            <p className="app-hint mono">
-              Blueprint:{' '}
-              {blueprint.state === 'ok'
-                ? `${blueprint.data.status} v${blueprint.data.version}`
-                : 'not extracted'}{' '}
-              · Scheme:{' '}
-              {schemes.state === 'ok'
-                ? schemes.data.length
-                  ? `${schemes.data.length} version(s), ${approvedScheme ? 'approved' : 'none approved'}`
-                  : 'none uploaded'
-                : 'not loaded'}
-            </p>
-          ) : null}
-
-          <div className="app-form__row">
-            <label className="app-form__label" htmlFor="assignment-name">
-              Assignment name
-            </label>
-            <input
-              id="assignment-name"
-              className="app-input"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              maxLength={300}
-              required
-            />
-          </div>
-
-          {message ? <p className="app-form__error">{message}</p> : null}
-
-          <div className="app-inline-actions">
-            <button
-              type="submit"
-              className="btn btn--small btn--primary"
-              disabled={
-                busy || !courseId || !approvedBlueprint || !approvedScheme || !name.trim()
-              }
-            >
-              {busy ? 'Creating…' : 'Create assignment'}
-            </button>
-            <button
-              type="button"
-              className="btn btn--small btn--outline"
-              onClick={reloadList}
-            >
-              Refresh list
-            </button>
-          </div>
-        </form>
-
-        <form className="app-form app-form--inline" onSubmit={createExam}>
-          <div className="app-form__row">
-            <label className="app-form__label" htmlFor="exam-title">
-              Create an exam
-            </label>
-            <input
-              id="exam-title"
-              className="app-input"
-              value={examTitle}
-              onChange={(event) => setExamTitle(event.target.value)}
-              placeholder="e.g. Year 11 Mathematics Paper 1"
-              maxLength={300}
-            />
-          </div>
-          <button
-            type="submit"
-            className="btn btn--small btn--outline"
-            disabled={busy || !examTitle.trim()}
-          >
-            Create exam
+        </div>
+        <div className="app-inline-actions">
+          <Link className="btn btn--small btn--outline" to="/classes">
+            Browse classes
+          </Link>
+          <button type="button" className="btn btn--small btn--outline" onClick={reload}>
+            Refresh
           </button>
-        </form>
+        </div>
       </Panel>
-      ) : (
-        <Panel title="Uploads only" note="Set by the engine, not this page">
-          <p className="panel-copy">
-            Your account may upload mark schemes and student scripts so marking keeps moving
-            when Google Classroom is unavailable. Creating an exam, creating an assignment and
-            approving a scheme stay with a teacher or administrator.
-          </p>
-          <div className="app-inline-actions">
-            <button type="button" className="btn btn--small btn--outline" onClick={reloadList}>
-              Refresh list
-            </button>
-          </div>
-        </Panel>
-      )}
 
-      {session.status === 'ready' ? (
-        <DataState state={list} capability="GET /api/v1/workspaces/{id}/assignments">
-          <Panel title="Assignment list" note="One row per cohort assignment">
-          <div className="table-scroll">
-            <table className="data-table">
-              <caption className="visually-hidden">Assignments in this workspace</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Assignment</th>
-                  <th scope="col">Class</th>
-                  <th scope="col">Review mode</th>
-                  <th scope="col">Threshold</th>
-                  <th scope="col">Created</th>
-                  <th scope="col">Open</th>
-                </tr>
-              </thead>
-              <tbody>
-                {list.state === 'ok' && list.data.length > 0 ? (
-                  list.data.map((assignment) => (
-                    <tr key={assignment.id}>
-                      <td>{assignment.name}</td>
-                      <td>
-                        {assignment.class_name ?? (
-                          <span className="app-hint">Unassigned (legacy)</span>
-                        )}
-                      </td>
-                      <td className="mono">{assignment.review_mode}</td>
-                      <td className="mono">{Math.round(assignment.completion_threshold * 100)}%</td>
-                      <td className="mono">{new Date(assignment.created_at).toLocaleDateString()}</td>
-                      <td>
-                        <Link
-                          className="btn btn--small btn--outline"
-                          to="/assignments/$assignmentId"
-                          params={{ assignmentId: assignment.id }}
-                        >
-                          Open
-                        </Link>
+      {session.status !== 'ready' ? (
+        <StatePanel
+          tone={session.status === 'loading' ? 'wip' : 'error'}
+          title={
+            session.status === 'loading'
+              ? 'Reading your workspace access'
+              : 'The engine did not return this account’s access'
+          }
+          capability="GET /api/v1/me"
+        >
+          <p>{session.reason ?? 'Assignments are listed only after the engine confirms the account.'}</p>
+        </StatePanel>
+      ) : (
+        <DataState state={list} capability="GET /api/v1/workspaces/{id}/assignments/overview">
+          <Panel title="Assignments" note={`${visible.length} shown`}>
+            <div className="table-scroll">
+              <table className="data-table">
+                <caption className="visually-hidden">Assignments you may access</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Assignment</th>
+                    <th scope="col">Class</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Due</th>
+                    <th scope="col">Students</th>
+                    <th scope="col">Submitted</th>
+                    <th scope="col">Corrected</th>
+                    <th scope="col">Review</th>
+                    <th scope="col">Failed</th>
+                    <th scope="col">Scheme</th>
+                    <th scope="col">Automation</th>
+                    <th scope="col">Open</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.length > 0 ? (
+                    visible.map((row) => (
+                      <tr key={row.assignment.id}>
+                        <td>
+                          <Link
+                            className="data-table__strong"
+                            to="/assignments/$assignmentId"
+                            params={{ assignmentId: row.assignment.id }}
+                          >
+                            {row.assignment.name}
+                          </Link>
+                          {row.warnings.length ? (
+                            <span className="app-hint app-hint--block">
+                              {row.warnings[0]}
+                            </span>
+                          ) : null}
+                        </td>
+                        <td>
+                          {row.assignment.course_id ? (
+                            <Link
+                              to="/classes/$courseId"
+                              params={{ courseId: row.assignment.course_id }}
+                            >
+                              {row.assignment.class_name ?? row.assignment.course_id}
+                            </Link>
+                          ) : (
+                            <span className="app-hint">No class</span>
+                          )}
+                        </td>
+                        <td>
+                          <AssignmentStatusChip status={row.assignment.status} />
+                        </td>
+                        <td className="mono">{formatDay(row.assignment.due_date)}</td>
+                        <td className="mono">{count(row.metrics.roster_students)}</td>
+                        <td className="mono">{row.metrics.submitted}</td>
+                        <td className="mono">{row.metrics.corrected}</td>
+                        <td className="mono">{row.metrics.awaiting_review}</td>
+                        <td className="mono">{row.metrics.failed}</td>
+                        <td>
+                          <StatusChip tone={row.mark_scheme.ready ? 'ok' : 'attention'}>
+                            {row.mark_scheme.ready ? 'Ready' : 'Not ready'}
+                          </StatusChip>
+                        </td>
+                        <td>
+                          <StatusChip tone={row.automation.enabled ? 'ok' : 'neutral'}>
+                            {row.automation.enabled ? 'On' : row.automation.configured ? 'Paused' : 'Off'}
+                          </StatusChip>
+                        </td>
+                        <td>
+                          <Link
+                            className="btn btn--small btn--outline"
+                            to="/assignments/$assignmentId"
+                            params={{ assignmentId: row.assignment.id }}
+                          >
+                            Open
+                          </Link>
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={12} className="data-table__empty">
+                        No assignment matches these filters.
                       </td>
                     </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={6} className="data-table__empty">
-                      No assignments yet. Create an exam, upload and approve its scheme, extract a
-                      blueprint, then create the assignment above.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {list.state === 'ok' && list.data.has_more ? (
+              <div className="app-inline-actions">
+                <button
+                  type="button"
+                  className="btn btn--small btn--outline"
+                  onClick={() => setLimit((value) => value + PAGE)}
+                >
+                  Load more
+                </button>
+              </div>
+            ) : null}
           </Panel>
         </DataState>
-      ) : null}
+      )}
     </div>
   )
 }

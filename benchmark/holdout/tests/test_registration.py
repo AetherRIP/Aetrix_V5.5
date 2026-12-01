@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from benchmark.holdout import (certification, compatibility, manifest, paper,
-                               registration, store)
+                               registration, revocation, store)
 
 
 def _register(env, **overrides):
@@ -174,3 +174,83 @@ def test_promotion_cannot_bypass_certification(env, approval_factory):
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(registration.RegistrationError, match="certification changed"):
         _approve(env, revision, approval_factory)
+
+
+# ---------------------------------------------------------------------------
+# Revocation: retiring certified evidence is a new revision with its own
+# explicit human approval, never an edit to the manifest it came from.
+# ---------------------------------------------------------------------------
+
+REASON = "Reference totals changed after re-adjudication of the audit sample."
+
+
+def _promoted(env, approval_factory):
+    return _approve(env, _register(env), approval_factory)
+
+
+def _revoke(env, path, approval_factory, *, paper_id="holdout-01", **overrides):
+    approval = approval_factory(revocation.revocation_id(path, paper_id))
+    kwargs = dict(manifest_path=path, paper_id=paper_id, reason=REASON,
+                  approval=approval, root=env["root"])
+    kwargs.update(overrides)
+    return revocation.revoke(**kwargs)
+
+
+def test_revocation_writes_a_new_revision_and_keeps_the_input(env, approval_factory):
+    promoted = _promoted(env, approval_factory)
+    path = Path(promoted["path"])
+    before = store.sha256_file(path)
+
+    result = _revoke(env, path, approval_factory)
+
+    assert result["papers"] == []
+    assert result["status"] == "blocked_no_certified_papers"
+    assert result["revocation"]["paper_id"] == "holdout-01"
+    assert result["revocation"]["manifest_base_sha256"] == before
+    assert result["revocation"]["identity_verified"] is False
+    assert manifest.validate_manifest(result, check_code=False)["valid"] is True
+    assert Path(result["path"]).is_file()
+    # The input revision is evidence: it is not edited.
+    assert store.sha256_file(path) == before
+    assert manifest.load(path)["papers"][0]["status"] == "certified"
+
+
+def test_revocation_requires_the_approval_for_this_revision(env, approval_factory):
+    promoted = _promoted(env, approval_factory)
+    path = Path(promoted["path"])
+    with pytest.raises(revocation.RevocationError, match="approval"):
+        _revoke(env, path, approval_factory,
+                approval=approval_factory("reg-some-other-revision"))
+
+
+def test_revocation_requires_a_stated_reason(env, approval_factory):
+    promoted = _promoted(env, approval_factory)
+    path = Path(promoted["path"])
+    with pytest.raises(revocation.RevocationError, match="reason"):
+        _revoke(env, path, approval_factory, reason="changed")
+
+
+def test_revocation_refuses_a_paper_that_is_not_certified_evidence(
+        env, approval_factory):
+    promoted = _promoted(env, approval_factory)
+    path = Path(promoted["path"])
+    with pytest.raises(revocation.RevocationError, match="not in this manifest"):
+        _revoke(env, path, approval_factory, paper_id="holdout-02")
+
+
+def test_revocation_refuses_an_uncertified_manifest(env, approval_factory):
+    # The base manifest carries no certified paper at all.
+    with pytest.raises(revocation.RevocationError, match="not in this manifest"):
+        _revoke(env, env["manifest"], approval_factory)
+
+
+def test_revocation_dry_run_writes_nothing(env, approval_factory):
+    promoted = _promoted(env, approval_factory)
+    path = Path(promoted["path"])
+    directory = env["root"] / "holdout" / "manifests"
+    before = sorted(p.name for p in directory.iterdir())
+
+    result = _revoke(env, path, approval_factory, dry_run=True)
+
+    assert "path" not in result
+    assert sorted(p.name for p in directory.iterdir()) == before

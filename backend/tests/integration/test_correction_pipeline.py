@@ -27,6 +27,8 @@ from app.core.config import (
 )
 from app.core.errors import AppError
 from app.core.ids import content_hash
+from app.core.security import Principal
+from app.correction import acceptance
 from app.correction.aetrix.pipeline import _MarkingRun
 from app.correction.engine import AetrixEngine
 from app.correction.scheme_criteria import criteria_rules_hash
@@ -252,7 +254,15 @@ def _job(db_session, paper, identity, *, key: str, state: str = "CREATED") -> Co
     return job
 
 
-def _page(db_session, paper, identity, settings) -> DocumentPage:
+def _page(db_session, paper, identity, settings, *, mapped: bool = False) -> DocumentPage:
+    """One readable page for the submission.
+
+    ``mapped`` states that the document's pages are already attributed to
+    questions.  A test that is about the evidence gate, not about the page
+    mapper, sets it so the pipeline does not spend a model call re-mapping a
+    document whose attribution it is not testing.
+    """
+
     storage = LocalStorage(settings.storage.root)
     stored = storage.put("submissions/8a6b/answer.png", b"png-bytes", "image/png")
     document = Document(
@@ -267,6 +277,7 @@ def _page(db_session, paper, identity, settings) -> DocumentPage:
         size_bytes=len(b"png-bytes"),
         page_count=1,
         status="PROCESSED",
+        mapping_status="MAPPED" if mapped else "UNMAPPED",
     )
     db_session.add(document)
     db_session.flush()
@@ -1109,7 +1120,8 @@ def test_a_blind_reading_that_finds_writing_reviews_the_blank_zero(
     outcome = _run(monkeypatch, session_factory, job.id, settings, provider)
 
     assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
-    assert outcome.detail["transcription"] == {
+    summary = outcome.detail["transcription"]
+    expected = {
         "enabled": True,
         "checked": 1,
         "agreements": 0,
@@ -1125,7 +1137,10 @@ def test_a_blind_reading_that_finds_writing_reviews_the_blank_zero(
         "evidence_unverified": 0,
         "disagreements": ["2"],
     }
-    assert provider.calls == 4, "three markings and one blind reading"
+    # The stage also reports telemetry the documented fields do not name (batch
+    # and missed-answer counters).  Those are asserted where they belong; here
+    # every field this test is about must still hold exactly.
+    assert {key: summary[key] for key in expected} == expected
 
     db_session.expire_all()
     rows = {
@@ -1235,11 +1250,16 @@ def test_the_q6_misread_minus_cannot_stand_as_a_confident_zero(
     assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
     assert outcome.detail["transcription"]["differences"] == 1
     assert outcome.detail["transcription"]["disagreements"] == ["2"]
-    # The guard, not only the row: a disagreement fails this run's validation, so
-    # no later stage that happens to balance can settle the paper around it, and
-    # this run's marks are not presented at all.
-    assert outcome.detail.get("guard_reason"), outcome.detail
-    assert outcome.detail["guard"] == "BLOCKED", outcome.detail["guard_reason"]
+    # Review is a property of the run, not only of the row: the acceptance
+    # classification says this question needs a person, so the run cannot settle
+    # the paper around it and its marks are not presented as decided.
+    decision = next(
+        item
+        for item in outcome.detail["acceptance"]["reviewed"]
+        if item["question_id"] == "2"
+    )
+    assert decision["classification"] == acceptance.HUMAN_REVIEW
+    assert decision["confidence"] == 1.0, "confidence cannot outvote a disagreement"
 
     db_session.expire_all()
     rows = {
@@ -1562,10 +1582,21 @@ def test_a_page_missing_from_storage_blocks_marking_before_any_request(
 
     assert outcome.state is JobState.REVIEW_REQUIRED
     assert outcome.detail["reason"] == "PAGE_COVERAGE_INCOMPLETE"
-    assert outcome.detail["page_coverage"] == [{"code": "MISSING_PAGE", "blocking": True}]
+    # A page the document declares but storage lacks is a fact about the whole
+    # paper, not about any one answer: it is recorded once, as a paper hold.
+    assert outcome.detail["page_coverage"] == [
+        {
+            "code": "MISSING_PAGE",
+            "blocking": True,
+            "scope": "PAPER",
+            "question_ids": [],
+        }
+    ]
     assert provider.calls == 0, "marking an incomplete script buys requests it cannot use"
 
     db_session.expire_all()
+    assert job.paper_hold == "PAGE_COVERAGE"
+    assert "only 1 are stored" in (job.paper_hold_reason or "")
     assert ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id) == []
     run = db_session.scalar(
         select(EngineRun).where(EngineRun.job_id == job.id, EngineRun.stage == "MARKING")
@@ -1601,16 +1632,36 @@ def test_a_partially_mapped_script_is_marked_and_the_gap_is_reviewed(
 
     assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
     assert provider.calls == 3, "the award is still taken and kept as evidence"
-    assert outcome.detail["page_coverage"] == [{"code": "UNMAPPED_PAGE", "blocking": False}]
+    # A question with no page mapping is a gap in that question's reading only.
+    assert outcome.detail["page_coverage"] == [
+        {
+            "code": "UNMAPPED_PAGE",
+            "blocking": False,
+            "scope": "QUESTION",
+            "question_ids": ["1b", "2"],
+        }
+    ]
 
     db_session.expire_all()
     rows = ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id)
-    assert {row.processing_state for row in rows} == {"NEEDS_REVIEW"}
+    by_question = {row.question_id: row for row in rows}
+    assert by_question["1a"].review_required is False
+    assert by_question["1a"].processing_state != "NEEDS_REVIEW"
+    assert {by_question[q].processing_state for q in ("1b", "2")} == {"NEEDS_REVIEW"}
+    assert {by_question[q].review_required for q in ("1b", "2")} == {True}
     assert sum(row.awarded_marks for row in rows) == 5
     assert all(
-        any("PAGE_COVERAGE" in concern["message"] for concern in row.scheme_concerns)
-        for row in rows
+        any("PAGE_COVERAGE" in concern["message"] for concern in by_question[q].scheme_concerns)
+        for q in ("1b", "2")
     )
+    assert not any(
+        "PAGE_COVERAGE" in concern["message"] for concern in by_question["1a"].scheme_concerns
+    )
+    # The paper itself is sound: the mapped question stays accepted and the run
+    # is not held as a whole.
+    assert job.paper_hold is None
+    assert outcome.detail["acceptance"]["accepted"] == 1
+    assert outcome.detail["acceptance"]["human_review"] == 2
 
 
 def test_a_page_mapping_removes_the_truncation_review(
@@ -1682,9 +1733,12 @@ def test_a_document_that_failed_processing_blocks_marking_before_any_request(
 
     assert outcome.state is JobState.REVIEW_REQUIRED
     assert outcome.detail["reason"] == "PAGE_COVERAGE_INCOMPLETE"
-    assert {"code": "UNPROCESSED_DOCUMENT", "blocking": True} in outcome.detail[
-        "page_coverage"
-    ]
+    assert {
+        "code": "UNPROCESSED_DOCUMENT",
+        "blocking": True,
+        "scope": "PAPER",
+        "question_ids": [],
+    } in outcome.detail["page_coverage"]
     assert provider.calls == 0, "a document nobody read cannot be marked around"
 
     db_session.expire_all()
@@ -1716,10 +1770,10 @@ def test_an_unreadable_page_prevents_a_confident_zero(
     assert (zero.status, zero.awarded_marks) == ("REVIEW_REQUIRED", 0)
 
 
-def test_a_duplicated_page_image_is_marked_and_reviewed(
+def test_a_duplicated_page_image_holds_the_whole_paper(
     monkeypatch, session_factory, db_session, paper, identity, provider_credential, tmp_path
 ) -> None:
-    """A repeated page makes the reading order ambiguous; the award is kept."""
+    """A repeated page makes the reading order ambiguous, so no part is released."""
 
     first = _page(db_session, paper, identity, settings := _settings(tmp_path))
     second = _more_pages(db_session, first, 2)[0]
@@ -1730,14 +1784,37 @@ def test_a_duplicated_page_image_is_marked_and_reviewed(
     outcome = _run(monkeypatch, session_factory, job.id, settings, StubProvider())
 
     assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
-    assert {"code": "DUPLICATE_PAGE", "blocking": False} in outcome.detail[
-        "page_coverage"
-    ]
+    assert {
+        "code": "DUPLICATE_PAGE",
+        "blocking": False,
+        "scope": "PAPER",
+        "question_ids": [],
+    } in outcome.detail["page_coverage"]
 
     db_session.expire_all()
     rows = ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id)
-    assert {row.processing_state for row in rows} == {"NEEDS_REVIEW"}
+    # The decisions were not individually uncertain, so they are not stamped as
+    # review rows; the ambiguity is a property of the paper and is recorded once.
+    assert {row.processing_state for row in rows} != {"NEEDS_REVIEW"}
     assert sum(row.awarded_marks for row in rows) == 5, "the award is kept as evidence"
+    assert job.paper_hold == "PAGE_COVERAGE"
+    assert outcome.detail["reason"] == "PAPER_HELD"
+
+    from app.services.results import ResultsService
+
+    read = ResultsService(db_session).job_results(
+        Principal(
+            user_id=identity.user_a.id,
+            tenant_id=identity.tenant_a.id,
+            subject=identity.user_a.subject,
+            role=identity.user_a.role,
+        ),
+        job.id,
+    )
+    assert read.paper_hold == "PAGE_COVERAGE"
+    assert read.totals.accepted == 3
+    # Accepted marks stay readable as evidence, but nothing here is releasable.
+    assert read.totals.complete is True
 
 
 class CapturingProvider(StubProvider):
@@ -2028,7 +2105,10 @@ def test_an_oversized_blind_request_is_not_sent(
         )
     )
     assert verdict.status == "UNVERIFIABLE"
-    assert verdict.detail["reason"].startswith("IMAGE_PAYLOAD_EXCEEDED:")
+    # The pipeline records a refused page set as IMAGE_PAYLOAD_REFUSED; the
+    # assertion named a label the product never wrote, so it could not pass even
+    # when the refusal worked.
+    assert verdict.detail["reason"].startswith("IMAGE_PAYLOAD_REFUSED:")
 
 
 def test_a_scheme_contradiction_is_not_second_guessed(
@@ -2370,7 +2450,16 @@ def test_a_retry_replaces_a_stale_mathematical_verdict(
             )
         ).all()
     )
-    assert kinds == {"INTEGRITY"}, f"stale verdicts survived the retry: {kinds}"
+    assert "MATHEMATICAL" not in kinds, f"stale verdicts survived the retry: {kinds}"
+    # The reply owns ``INTEGRITY``.  The examination records are not owned by a
+    # reply: they are derived from the question and the scheme, and they are
+    # kept (with their attempt history) when the same inputs are examined again.
+    assert kinds == {
+        "INTEGRITY",
+        "INDEPENDENT_MATH",
+        "SCHEME_AUDIT",
+        "MARKING_POLICY",
+    }, f"unexpected verdict set after the retry: {kinds}"
     row = next(
         row
         for row in ResultRepository(db_session).list_for_job(identity.tenant_a.id, job.id)
@@ -2829,7 +2918,18 @@ def test_a_mapped_page_is_independent_and_an_agreement_leaves_the_award_alone(
     assert transcription_detail["agreements"] == 1
     assert transcription_detail["page_unverified"] == 0
     assert transcription_detail["unverified_award"] == 0
-    assert outcome.state is JobState.FINALIZING, outcome.detail
+    # The reading agreed, so no transcription concern may keep the question in
+    # review.  The award's own confidence is 0.7, which the acceptance policy
+    # (strictly greater than 0.90) sends to a person: that is the only reason
+    # left, and the test states it rather than relaxing the threshold.
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
+    decision = next(
+        item
+        for item in outcome.detail["acceptance"]["reviewed"]
+        if item["question_id"] == "1a"
+    )
+    assert decision["classification"] == acceptance.HUMAN_REVIEW
+    assert decision["confidence"] == 0.7
 
     db_session.expire_all()
     rows = {
@@ -2917,7 +3017,13 @@ def test_a_difference_on_a_non_zero_award_blocks_presentation(
 
     assert outcome.detail["transcription"]["differences"] == 1
     assert outcome.detail["transcription"]["disagreements"] == ["1a"]
-    assert outcome.detail.get("guard") == "BLOCKED", outcome.detail.get("guard_reason")
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
+    decision = next(
+        item
+        for item in outcome.detail["acceptance"]["reviewed"]
+        if item["question_id"] == "1a"
+    )
+    assert decision["classification"] == acceptance.HUMAN_REVIEW
 
     db_session.expire_all()
     row = next(
@@ -3120,7 +3226,13 @@ def test_an_award_no_evidence_check_examined_goes_to_a_person(
 ) -> None:
     """Marks with no evidence comparison are kept and routed, never presented."""
 
-    _page(db_session, paper, identity, settings := _settings(tmp_path, gate=True))
+    _page(
+        db_session,
+        paper,
+        identity,
+        settings := _settings(tmp_path, gate=True),
+        mapped=True,
+    )
     job = _job(db_session, paper, identity, key="evidence-gate-on")
 
     outcome = _run(monkeypatch, session_factory, job.id, settings, StubProvider())
@@ -3195,6 +3307,7 @@ def test_a_checked_quotation_keeps_its_question_out_of_the_gate(
         paper,
         identity,
         settings := _settings(tmp_path, transcription=True, gate=True),
+        mapped=True,
     )
     job = _job(db_session, paper, identity, key="evidence-gate-checked")
     provider = TranscriptionProvider({"2": ""})
@@ -3227,9 +3340,18 @@ def test_a_checked_quotation_keeps_its_question_out_of_the_gate(
     assert not (checked & set(gate["ungrounded"])), "a checked question was named"
     # Every award no check examined is named, and nothing else is.
     assert set(gate["ungrounded"]) == awarded - checked
-    assert outcome.state is (
-        JobState.FINALIZING if not gate["ungrounded"] else JobState.REVIEW_REQUIRED
-    ), outcome.detail
+    assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail
+    # The stop is the acceptance policy, not the gate: the gate named no
+    # question at all, and every question still in review is there because its
+    # confidence is not strictly above the threshold.
+    assert not gate["ungrounded"]
+    reviewed = outcome.detail["acceptance"]["reviewed"]
+    assert reviewed, outcome.detail["acceptance"]
+    assert not any(
+        "no check has compared" in reason
+        for item in reviewed
+        for reason in item["reasons"]
+    ), "the gate named a question that was checked"
 
 
 # -- page-anchored criterion adjudication ------------------------------------

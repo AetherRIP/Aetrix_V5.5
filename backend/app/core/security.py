@@ -37,6 +37,22 @@ class Principal:
     #: workspace membership role: a workspace OWNER is not a platform operator.
     platform_role: str = ""
 
+    @classmethod
+    def automation(cls, tenant_id: UUID) -> Principal:
+        """The engine's own actor for a sweep nobody clicked.
+
+        It is not a person and must never be attributed to one: the nil user id
+        is deliberate, and every audit row written for a scheduled run records
+        ``SYSTEM`` rather than a workspace member.
+        """
+
+        return cls(
+            user_id=UUID(int=0),
+            tenant_id=tenant_id,
+            subject="system:assignment-automation",
+            role="ADMIN",
+        )
+
     @property
     def is_platform_admin(self) -> bool:
         return self.platform_role in {"PLATFORM_OWNER", "ADMIN"}

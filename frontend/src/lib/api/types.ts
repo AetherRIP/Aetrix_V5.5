@@ -155,6 +155,204 @@ export type Assignment = {
   course_id: string | null
   class_name: string | null
   created_at: string
+  /** Lifecycle. A DRAFT or ARCHIVED assignment accepts no correction job. */
+  status: AssignmentStatus
+  instructions: string | null
+  due_date: string | null
+  published_at: string | null
+  closed_at: string | null
+  archived_at: string | null
+  /** Set when the teacher released grades; correction completion is separate. */
+  results_released_at: string | null
+}
+
+export type AssignmentStatus = 'DRAFT' | 'PUBLISHED' | 'CLOSED' | 'ARCHIVED'
+
+/**
+ * Counts read from stored rows. `null` means the engine cannot answer — an
+ * assignment with no class has no roster — and is never rendered as a zero.
+ */
+export type AssignmentMetrics = {
+  roster_students: number | null
+  submitted: number
+  missing: number | null
+  corrected: number
+  processing: number
+  awaiting_review: number
+  failed: number
+  not_queued: number
+}
+
+export type AssignmentMarkSchemeState = {
+  scheme_version_id: string | null
+  version: number | null
+  status: string | null
+  criteria_approved_at: string | null
+  ready: boolean
+  reason: string | null
+  problems: string[]
+}
+
+export type RemarkPolicy = 'NEW_ONLY' | 'CHANGED' | 'ALL_ELIGIBLE'
+
+export type AssignmentAutomationState = {
+  configured: boolean
+  event_driven: boolean
+  schedule_minutes: number
+  /** Which changed inputs may be re-marked without a person asking again. */
+  remark_policy: RemarkPolicy
+  paused_at: string | null
+  paused_by: string | null
+  enabled: boolean
+  ready: boolean
+  next_check_at: string | null
+  due_now: boolean
+  last_check_at: string | null
+  last_check_trigger: string | null
+  last_check_outcome: string | null
+  last_check_eligible: number | null
+  last_check_queued: number | null
+  last_check_existing: number | null
+}
+
+export type AssignmentPermissions = {
+  can_manage: boolean
+  can_review: boolean
+  can_release_grades: boolean
+}
+
+export type AssignmentActivityItem = {
+  id: string
+  created_at: string
+  action: string
+  entity_type: string
+  entity_id: string
+  actor_type: string
+  actor_label: string | null
+  detail: Record<string, unknown>
+}
+
+export type AssignmentActivityPage = {
+  items: AssignmentActivityItem[]
+  limit: number
+  offset: number
+  has_more: boolean
+}
+
+export type AssignmentSummary = {
+  assignment: Assignment
+  metrics: AssignmentMetrics
+  mark_scheme: AssignmentMarkSchemeState
+  automation: AssignmentAutomationState
+  warnings: string[]
+}
+
+export type AssignmentOverview = AssignmentSummary & {
+  permissions: AssignmentPermissions
+  latest_activity: AssignmentActivityItem[]
+}
+
+export type AssignmentListPage = {
+  items: AssignmentSummary[]
+  limit: number
+  offset: number
+  has_more: boolean
+}
+
+export type AssignmentSubmissionRow = {
+  submission_id: string
+  student_ref: string
+  submitted_at: string
+  status: string
+  late: boolean | null
+  job_id: string | null
+  job_state: JobState | null
+  job_attempts: number
+  last_attempt_at: string | null
+  total_awarded: number | null
+  total_max: number | null
+  awaiting_review: number
+  failure: string | null
+}
+
+export type AssignmentSubmissionPage = {
+  items: AssignmentSubmissionRow[]
+  limit: number
+  offset: number
+  has_more: boolean
+  due_date: string | null
+}
+
+export type AssignmentResultRow = {
+  submission_id: string
+  student_ref: string
+  job_id: string
+  job_state: JobState
+  /** Marks from decided questions only; null when nothing is decided yet. */
+  total_awarded: number | null
+  /** The assignment's possible marks for this submission. */
+  total_max: number
+  /** Marks among the decided questions: the only percentage basis. */
+  decided_max: number
+  percentage: number | null
+  decided: number
+  undecided: number
+  awaiting_review: number
+  reviewed: number
+  questions: number
+  state: AssignmentResultState
+}
+
+export type AssignmentResultState =
+  | 'FULLY_MARKED'
+  | 'PARTIALLY_MARKED'
+  | 'AWAITING_REVIEW'
+  | 'NOT_SCORED'
+  | 'FAILED'
+
+export type AssignmentResults = {
+  items: AssignmentResultRow[]
+  limit: number
+  offset: number
+  has_more: boolean
+  released_at: string | null
+  awaiting_review: number
+  failed: number
+}
+
+export type AssignmentReconcileReport = {
+  outcome: 'OK' | 'SKIPPED' | 'FAILED'
+  reason: string | null
+  checked_at: string
+  eligible: number
+  queued: number
+  existing: number
+  blocked: { submission_id: string; student_ref: string; reason: string }[]
+  queued_job_ids: string[]
+}
+
+export type AssignmentReviewItem = {
+  submission_id: string
+  student_ref: string
+  job_id: string
+  question_id: string
+  max_marks: number
+  awarded_marks: number
+  confidence: number | null
+  review_required: boolean
+  student_answer: string | null
+  working_summary: string | null
+  /** Why this decision is withheld, from the decision's own record. */
+  reasons: string[]
+  /** `HUMAN_REVIEW` or `TECHNICAL_FAILURE`. */
+  classification: string | null
+  /** The engine's award; not part of any accepted total until resolved. */
+  provisional_awarded_marks: number | null
+}
+
+export type AssignmentReviewPage = {
+  items: AssignmentReviewItem[]
+  total: number
 }
 
 /**
@@ -666,6 +864,24 @@ export type QuestionResult = {
   evidence: Evidence[]
   /** Which required checks ran for this question, and how they ended. */
   verification: QuestionVerification | null
+  /**
+   * This decision's own acceptance outcome. The server computes it once, so the
+   * Results tab, the report and the review queue cannot disagree about whether
+   * a mark counts. `null` only for a response stored before the field existed.
+   */
+  acceptance: QuestionAcceptance | null
+}
+
+/** One decision's acceptance, as the server classified it. */
+export type QuestionAcceptance = {
+  classification:
+    | 'ACCEPTED'
+    | 'HUMAN_REVIEW'
+    | 'TECHNICAL_FAILURE'
+    | 'NOT_PROCESSED'
+    | (string & {})
+  /** Why the decision was withheld; empty when it was accepted. */
+  reasons: string[]
 }
 
 export type VerificationKind =
@@ -675,6 +891,12 @@ export type VerificationKind =
   | 'TRANSCRIPTION'
   | 'SCHEME_MATHEMATICAL'
   | 'EVIDENCE'
+  /** The question solved from its own statement, before any scheme answer. */
+  | 'INDEPENDENT_MATH'
+  /** The approved scheme's answer audited against that independent solution. */
+  | 'SCHEME_AUDIT'
+  /** The accuracy rules the scheme states, applied to the written answer. */
+  | 'MARKING_POLICY'
   /** A kind this build does not know yet is still displayed, never relabelled. */
   | (string & {})
 
@@ -728,13 +950,19 @@ export type JobResults = {
   verification_status: string | null
   /** `AUTOMATED_REFUSED` means this run is evidence, not the submission's result. */
   result_source: string | null
+  /**
+   * What the independent second marking stage did: `COMPLETED`, `DISABLED`,
+   * `NOT_REQUIRED` (no eligible question or no budget) or `UNAVAILABLE` (no
+   * permitted independent model). Distinct from "no verdicts were stored".
+   */
+  double_check_status?: string | null
   /** A newer run was refused by the result guard and is deliberately not shown. */
   refused_newer_job_id: string | null
   questions: QuestionResult[]
   verifications: Verification[]
   reviews: ReviewDecision[]
   totals: {
-    /** Awarded and available marks over decided questions only. */
+    /** Awarded and available marks over *accepted* questions only. */
     awarded: number
     total: number
     questions: number
@@ -744,9 +972,24 @@ export type JobResults = {
     complete: boolean
     unanswered: number
     review_required: number
+    /** Decisions accepted by the engine, one per question. */
+    accepted: number
+    /** Decisions waiting for a person. */
+    human_review: number
+    /** Decisions the engine could not complete; not zero-mark decisions. */
+    technical_failure: number
+    /** Questions no decision reached at all. */
+    not_processed: number
+    /** Maximum marks held by decisions awaiting review. */
+    withheld_marks: number
+    /** Maximum marks held by decisions that failed technically. */
+    technical_marks: number
     approved: boolean
     state: string
   }
+  /** Set when the whole paper is held; every decision is then unreleasable. */
+  paper_hold: string | null
+  paper_hold_reason: string | null
   approved_at: string | null
   approved_by: string | null
   record_version: number

@@ -145,6 +145,7 @@ def _run(db_session, script, paper) -> _MarkingRun:
     working.integrity_findings = []
     working.scheme_findings = []
     working.coverage_messages = []
+    working.question_coverage = {}
     working.leaf_by_question = {}
     working.page_index = provenance.PageIndex.build(
         script.pages, [script.document]

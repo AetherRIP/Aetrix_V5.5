@@ -194,13 +194,49 @@ cmd_install() {
   [ -x "$dir/.venv/bin/uvicorn" ] || die "uvicorn missing"
 
   chown -R aetrix:aetrix "$dir"
+  write_release_metadata "$dir" "$rid"
   echo "$rid" > "$STATE/staged"
   log "installed $rid"
+}
+
+write_release_metadata() {
+  # /health and /version name the installed release from metadata inside it, so
+  # an artifact that arrives without metadata gets one written here.  The commit
+  # comes from the artifact's own build (AETRIX_RELEASE_COMMIT) and is never
+  # inferred from the latest repository HEAD; without it the field says
+  # "unknown" instead of naming a commit nobody can verify.
+  local dir=$1 rid=$2
+  local metadata="$dir/RELEASE_METADATA.json"
+  local writer="$dir/scripts/write_release_metadata.py"
+  if [ -f "$metadata" ]; then
+    log "release metadata: shipped with the artifact"
+    return 0
+  fi
+  if [ ! -f "$writer" ]; then
+    log "release metadata: artifact has no writer; /health will report unknown"
+    return 0
+  fi
+  local commit="${AETRIX_RELEASE_COMMIT:-unknown}"
+  local flags=(--out "$metadata" --commit "$commit" --release "$rid")
+  case "$rid" in
+    *-local) flags+=(--working-tree-dirty) ;;
+  esac
+  if "$dir/.venv/bin/python" "$writer" "${flags[@]}" >/dev/null 2>&1; then
+    log "release metadata: commit=$commit release=$rid"
+  else
+    log "release metadata: writer failed; /health will report unknown"
+  fi
 }
 
 cmd_activate() {
   require_root
   local rid=$1 restart=${2:-}
+  # The install that precedes this in a deploy creates the directory; wait for
+  # it briefly rather than failing an activation that raced its own install.
+  for _ in 1 2 3 4 5; do
+    [ -d "$RELEASES/$rid" ] && break
+    sleep 1
+  done
   [ -d "$RELEASES/$rid" ] || die "release not found: $rid"
   local previous; previous=$(current_release)
 
@@ -241,6 +277,16 @@ cmd_activate() {
     log "no previous release to roll back to"
   fi
   exit 2
+}
+
+cmd_deploy() {
+  # Install and activate in one invocation.  Two separate `sudo` calls ran into
+  # an activation that could not see the directory the install had just created,
+  # even though it existed moments later; keeping the pair in one process makes
+  # the handover a plain function call rather than a second trip through sudo.
+  local rid=$1 tarball=$2
+  cmd_install "$rid" "$tarball" || exit 1
+  cmd_activate "$rid"
 }
 
 cmd_rollback() {
@@ -306,6 +352,7 @@ cmd_releases() {
 
 case "${1:-}" in
   install)  shift; cmd_install "$@" ;;
+  deploy)   shift; cmd_deploy "$@" ;;
   activate) shift; cmd_activate "$@" ;;
   rollback) cmd_rollback ;;
   status)   cmd_status ;;

@@ -163,8 +163,17 @@ test.describe('sign-in page', () => {
 
   test('theme choice persists on the sign-in page', async ({ context }) => {
     const first = await open(context, '/sign-in')
-    await first.getByRole('button', { name: 'Light', exact: true }).click()
-    await expect(first.locator('html')).toHaveAttribute('data-theme', 'light')
+    // The switch is inert until React hydrates, so the click is retried rather
+    // than assumed to land on a live handler the instant the document loads.
+    await expect
+      .poll(
+        async () => {
+          await first.getByRole('button', { name: 'Light', exact: true }).click()
+          return first.evaluate(() => document.documentElement.getAttribute('data-theme'))
+        },
+        { timeout: 15_000, intervals: [250, 500, 1_000] },
+      )
+      .toBe('light')
     expect(await first.evaluate(() => localStorage.getItem('aetrix:theme'))).toBe('light')
 
     const second = await open(context, '/sign-in')

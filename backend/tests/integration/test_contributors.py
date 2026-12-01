@@ -19,6 +19,7 @@ import uuid
 import pytest
 from app.core.config import ModelQuota, get_settings
 from app.core.errors import AppError
+from app.core.marking_policy import MARKING_MODELS
 from app.core.security import SecretBox
 from app.db.models import (
     CorrectionJob,
@@ -84,9 +85,14 @@ def _settings(*, rpm: int = 100, rpd: int = 5000):
                         model: ModelQuota(
                             requests_per_minute=rpm, requests_per_day=rpd
                         )
+                        # Every model the marking route can reach needs a stated
+                        # allowance: the engine refuses to spend a request
+                        # against an unknown one, and the route is five models.
                         for model in (
+                            *MARKING_MODELS,
                             base.provider.model_primary,
                             base.provider.model_review,
+                            base.provider.model_lightweight,
                         )
                     },
                 }

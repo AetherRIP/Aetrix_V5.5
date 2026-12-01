@@ -41,7 +41,9 @@ pytestmark = pytest.mark.integration
 LEAVES = {"1a": 2, "1b": 3, "2": 5}
 
 
-def _settings(mode: str, *, gate: bool = False) -> Settings:
+def _settings(
+    mode: str, *, gate: bool = False, transcription: bool = True
+) -> Settings:
     base = get_settings()
     marking = base.marking.model_copy(
         update={
@@ -51,6 +53,10 @@ def _settings(mode: str, *, gate: bool = False) -> Settings:
             # review and replace the subject of each test with that outcome.  The
             # gate's own tests live in the sibling pipeline suite.
             "require_evidence_for_award": gate,
+            # With the gate on, the pipeline buys one evidence reading per award
+            # to satisfy it.  A test that needs the "nothing was examined" shape
+            # states that the stage is off instead of assuming it is.
+            "transcription_enabled": transcription,
         }
     )
     return base.model_copy(update={"marking": marking})
@@ -596,7 +602,7 @@ def test_an_unchecked_whole_paper_award_is_routed_to_a_person(
     provider = ModeAwareProvider(_paper_body("1a", "1b", "2"))
 
     outcome = AetrixPipeline(provider=provider, storage=storage).run(
-        job, db_session, _settings("WHOLE_PAPER", gate=True)
+        job, db_session,         _settings("WHOLE_PAPER", gate=True, transcription=False)
     )
 
     assert outcome.state is JobState.REVIEW_REQUIRED, outcome.detail

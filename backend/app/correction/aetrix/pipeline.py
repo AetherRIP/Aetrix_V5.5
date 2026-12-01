@@ -37,6 +37,7 @@ from __future__ import annotations
 import threading
 import uuid
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -73,6 +74,7 @@ from ...db.models import (
     ProviderResponse,
     ProviderUsage,
     QuestionResult,
+    ReconciliationFindingRecord,
     VerificationResult,
 )
 from ...db.repositories import DocumentRepository, MarkSchemeRepository, ResultRepository
@@ -95,13 +97,20 @@ from .. import (
     evidence,
     evidence_check,
     evidence_support,
+    examination,
+    independent_math,
     page_coverage,
     page_images,
+    paper_extraction,
+    paper_reconciliation,
     provenance,
+    reconciliation,
     recovery,
+    resolutions,
     runs,
     sampling,
     scheme_check,
+    scheme_extraction,
     transcription,
     transcription_batch,
     transcription_compare,
@@ -410,6 +419,32 @@ def _criterion_lines(criteria: list[Any]) -> list[str]:
     return lines
 
 
+def _reconciliation_identity(
+    session: Session,
+    current: CorrectionJob,
+    *,
+    code: str,
+    subject: str,
+    paper_hash: str | None,
+) -> str:
+    """The exact inputs one finding depends on, as resolutions defines them."""
+
+    from ...db.models import ExamBlueprintVersion as _Blueprint
+    from ...db.models import MarkSchemeVersion as _Scheme
+
+    scheme = session.get(_Scheme, current.scheme_version_id)
+    blueprint = session.get(_Blueprint, current.blueprint_version_id)
+    return resolutions.source_identity(
+        scheme_version_id=current.scheme_version_id,
+        blueprint_version_id=current.blueprint_version_id,
+        scheme_content_hash=getattr(scheme, "content_hash", None),
+        blueprint_content_hash=getattr(blueprint, "content_hash", None),
+        paper_content_hash=paper_hash,
+        code=code,
+        subject=subject,
+    )
+
+
 def _content_hash(value: Any) -> str | None:
     raw = getattr(value, "content_hash", None)
     return str(raw) if raw else None
@@ -451,6 +486,19 @@ def _paper_targets(
         if found is None or _retryable(found):
             targets.append(leaf)
     return targets
+
+
+def _audit_status(exam: examination.QuestionExamination) -> str:
+    """The stored verdict for a scheme audit, in the vocabulary the table holds."""
+
+    if exam.audit is None:
+        return "SKIPPED"
+    return {
+        independent_math.AUDIT_AGREES: "AGREES",
+        independent_math.AUDIT_EQUIVALENT_FORM: "EQUIVALENT",
+        independent_math.AUDIT_DISAGREES: "DIFFERS",
+        independent_math.AUDIT_UNVERIFIABLE: "UNVERIFIABLE",
+    }.get(exam.audit.status, "UNKNOWN")
 
 
 def _with_concern(
@@ -651,11 +699,20 @@ def _sync_coverage(
     coverage_messages: list[str],
     *,
     min_confidence: float,
+    question_coverage: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Apply the current coverage findings to rows written by an earlier run."""
+    """Apply the current coverage findings to rows written by an earlier run.
+
+    ``coverage_messages`` are the paper-scoped findings, and they are deliberately
+    **not** applied to rows: a paper-level gap is recorded on the job as a paper
+    hold, because holding the result and flagging each answer are different
+    claims.  Only a finding about a question reaches that question's row, through
+    ``question_coverage``.
+    """
 
     if not rows:
         return []
+    per_question = question_coverage or {}
     integrity = {
         str(item.question_id): str(item.status)
         for item in session.scalars(
@@ -669,13 +726,32 @@ def _sync_coverage(
     for row in rows:
         change = sync_coverage_concerns(
             row,
-            coverage_messages,
+            list(per_question.get(str(row.question_id), ())),
             integrity_passed=integrity.get(str(row.question_id)) == "PASS",
             min_confidence=min_confidence,
         )
         if change["changed"]:
             changes.append({"question_id": str(row.question_id), **change})
     return changes
+
+
+def coverage_detail(coverage: list[Any]) -> list[dict[str, Any]]:
+    """The recorded shape of every coverage finding, including who it is about.
+
+    The scope is stored rather than inferred later: a reader of the run must be
+    able to tell a held paper from a withheld question without re-running the
+    assessment against page rows that may since have changed.
+    """
+
+    return [
+        {
+            "code": finding.code,
+            "blocking": finding.blocking,
+            "scope": finding.scope,
+            "question_ids": list(finding.question_ids),
+        }
+        for finding in coverage
+    ]
 
 
 def review_reasons_for(rows: list[QuestionResult]) -> list[str]:
@@ -740,6 +816,37 @@ def omitted_leaves(
 
     present = {str(row.question_id) for row in rows}
     return sorted(str(leaf[0]) for leaf in leaves if str(leaf[0]) not in present)
+
+
+def _mark_point_key(component: Any) -> str:
+    """The printed mark point a reply named, without its occurrence suffix.
+
+    A reply may name the stable reference (``M1#2``) or only the printed code
+    (``M1``); both mean a mark point on the scheme's ``M1`` criterion, so the
+    comparison between two examiners is made on the code they share.
+    """
+
+    raw = str(getattr(component, "reference", None) or getattr(component, "code", "") or "")
+    return raw.split("#", 1)[0].strip().upper()
+
+
+def _criterion_award_diff(
+    first: dict[str, bool], second: dict[str, bool]
+) -> list[str]:
+    """The mark points two examiners awarded differently.
+
+    Only a point **both** examiners expressed is a disagreement.  A second
+    examiner that reports only the points it awarded is not contradicting the
+    points it did not mention — treating silence as a contradiction would turn
+    every concise second opinion into a review item, which is the opposite of
+    what the second opinion is for.
+    """
+
+    return sorted(
+        code
+        for code in set(first) & set(second)
+        if first[code] != second[code]
+    )
 
 
 def _retryable(row: QuestionResult) -> bool:
@@ -886,6 +993,11 @@ class _MarkingRun:
     integrity_findings: list[str] = field(default_factory=list)
     scheme_findings: list[str] = field(default_factory=list)
     coverage_messages: list[str] = field(default_factory=list)
+    #: Coverage findings about specific decisions.  A finding scoped to one
+    #: question flags that row and no other; the paper-scoped list above never
+    #: reaches a row, because it is a fact about the submission, not about any
+    #: answer in it.
+    question_coverage: dict[str, tuple[str, ...]] = field(default_factory=dict)
     leaf_by_question: dict[str, tuple[str, int, str | None, str]] = field(default_factory=dict)
     #: Page numbers of the original student documents, for evidence attribution.
     page_index: provenance.PageIndex = field(default_factory=provenance.PageIndex)
@@ -1294,7 +1406,13 @@ class _MarkingRun:
                 ErrorCode.CONFIGURATION_ERROR,
                 "The pages of this reading cannot be sent within the image "
                 f"budget: {error}",
-                details={"reason": "IMAGE_BUDGET"},
+                details={
+                    "reason": "IMAGE_BUDGET",
+                    "pages": [page.page_index for page in pages],
+                    "budget_bytes": int(
+                        self.settings.marking.transcription_max_image_bytes
+                    ),
+                },
             ) from error
 
     def _transcription_batch_inputs(
@@ -2434,7 +2552,7 @@ class _MarkingRun:
                 f"{mark.question_id}: {finding.code} ({finding.severity})"
             )
         recorded_only = [finding for finding in scheme_findings if finding not in reviewable]
-        for message in self.coverage_messages:
+        for message in self.question_coverage.get(str(mark.question_id), ()):
             concerns.append(f"PAGE_COVERAGE: {message}")
         if normalised.anomaly == evidence.OVER_MAX_AWARD:
             # The model's claim is kept in raw_awarded_marks; the stored award is
@@ -2860,15 +2978,35 @@ class AetrixPipeline(CorrectionPipeline):
             unprocessed_documents=unprocessed_documents,
         )
         blocking_coverage = [finding for finding in coverage if finding.blocking]
-        # A review-worthy coverage finding is attached to every stored question:
-        # the award is kept as evidence, but it is never presented as if the whole
-        # script had been read.
-        coverage_messages = [finding.message for finding in coverage if finding.review]
+        # A coverage finding is about the paper or about named decisions; it is
+        # never a fact about every answer.  A paper-scoped finding holds the whole
+        # result on the job, and a question-scoped one withholds only the decisions
+        # it names.  Stamping a paper-level gap onto every row was how one
+        # ambiguous page used to turn thirty-nine sound decisions into manual work.
+        coverage_messages = [
+            finding.message
+            for finding in coverage
+            if finding.review and finding.scope == page_coverage.SCOPE_PAPER
+        ]
+        question_coverage: dict[str, tuple[str, ...]] = {}
+        for finding in coverage:
+            if not finding.review or finding.scope != page_coverage.SCOPE_QUESTION:
+                continue
+            for question_id in finding.question_ids:
+                question_coverage.setdefault(str(question_id), ())
+                question_coverage[str(question_id)] = (
+                    *question_coverage[str(question_id)],
+                    finding.message,
+                )
         if blocking_coverage:
             # A page the document declares but storage does not hold may carry the
             # answer to a question.  Marking the pages that did arrive would turn a
             # missing page into an apparent blank, so nothing is marked and nothing
             # is charged to the provider.
+            current.paper_hold = page_coverage.PAPER_HOLD_PAGE_COVERAGE
+            current.paper_hold_reason = "; ".join(
+                finding.message for finding in blocking_coverage
+            )[:2000]
             runs.record_run(
                 session,
                 job=current,
@@ -2886,13 +3024,11 @@ class AetrixPipeline(CorrectionPipeline):
                 {
                     "reason": "PAGE_COVERAGE_INCOMPLETE",
                     "review_mode": policy.mode,
+                    "paper_hold": current.paper_hold,
                     "review_reasons": [
                         finding.message for finding in blocking_coverage
                     ][:10],
-                    "page_coverage": [
-                        {"code": finding.code, "blocking": finding.blocking}
-                        for finding in coverage
-                    ],
+                    "page_coverage": coverage_detail(coverage),
                 },
             )
 
@@ -2914,6 +3050,7 @@ class AetrixPipeline(CorrectionPipeline):
             marking_mode=marking_mode,
             page_cap=_coverage_page_cap(marking_mode, settings),
             coverage_messages=coverage_messages,
+            question_coverage=question_coverage,
             leaf_by_question={leaf[0]: leaf for leaf in leaves},
             page_index=provenance.PageIndex.build(pages, processed_documents),
         )
@@ -2958,8 +3095,42 @@ class AetrixPipeline(CorrectionPipeline):
             results.list_for_job(tenant_id, current.id),
             coverage_messages,
             min_confidence=settings.marking.min_confidence,
+            question_coverage=question_coverage,
         )
-        if coverage_sync:
+        # A paper-scoped gap holds the whole result: nothing is refused, but the
+        # job cannot be approved until the paper's own integrity is sound.  It is
+        # cleared on the next execution, so a fixed mapping releases the paper
+        # instead of a stale hold following it forever.
+        current.paper_hold = (
+            page_coverage.PAPER_HOLD_PAGE_COVERAGE if coverage_messages else None
+        )
+        current.paper_hold_reason = "; ".join(coverage_messages)[:2000] or None
+        if coverage_sync or coverage_messages:
+            session.commit()
+
+        # -- paper/scheme reconciliation ------------------------------------
+        # The blueprint and the scheme are the two documents every award rests
+        # on.  If they disagree about what the paper is — a question the scheme
+        # forgot, a mark total that does not match, a criterion capacity above
+        # the question's maximum — the questions that depend on the disagreement
+        # are withheld, and a document-wide disagreement holds the paper.  A
+        # local gap never touches another question.  The comparison is
+        # deterministic, so it runs before any request is paid for.
+        reconciliation = self._reconcile(
+            working,
+            leaves=leaves,
+            criteria=scheme_criteria,
+        )
+        if reconciliation is not None and reconciliation.paper_hold:
+            # The coverage hold is about the submission's own pages; this one is
+            # about the document pair.  The page hold is the more specific fact,
+            # so it is kept when both apply.
+            if not current.paper_hold:
+                current.paper_hold = page_coverage.PAPER_HOLD_SCHEME_RECONCILIATION
+                blocking = [
+                    finding.message for finding in reconciliation.blocking
+                ]
+                current.paper_hold_reason = "; ".join(blocking)[:2000] or None
             session.commit()
 
         current.scheme_hash = _content_hash(scheme)
@@ -3127,10 +3298,7 @@ class AetrixPipeline(CorrectionPipeline):
                 "review_mode": policy.mode,
                 "integrity_findings": list(dict.fromkeys(working.integrity_findings))[:20],
                 "scheme_findings": list(dict.fromkeys(working.scheme_findings))[:20],
-                "page_coverage": [
-                    {"code": finding.code, "blocking": finding.blocking}
-                    for finding in coverage
-                ],
+                "page_coverage": coverage_detail(coverage),
                 "prompt_versions": working.prompt_versions,
                 "marking_mode": working.marking_mode,
                 "configured_marking_mode": configured_mode,
@@ -3173,10 +3341,7 @@ class AetrixPipeline(CorrectionPipeline):
                 "count": len(working.integrity_findings),
                 "findings": list(dict.fromkeys(working.integrity_findings))[:20],
                 "scheme_findings": list(dict.fromkeys(working.scheme_findings))[:20],
-                "page_coverage": [
-                    {"code": finding.code, "blocking": finding.blocking}
-                    for finding in coverage
-                ],
+                "page_coverage": coverage_detail(coverage),
             },
         )
         session.commit()
@@ -3264,6 +3429,25 @@ class AetrixPipeline(CorrectionPipeline):
                 JobState.CANCELLED, {"reason": "cancelled during verification"}
             )
         if double_check is not None:
+            rows = results.list_for_job(tenant_id, current.id)
+
+        # -- deterministic examination --------------------------------------
+        # Every award is examined against its own mathematics and against the
+        # policy the scheme states.  Nothing here calls a provider: the solution
+        # is derived from the question, the scheme's answer is audited only
+        # afterwards, and a definite contradiction keeps that question in review
+        # while every other decision stands.
+        examination_detail = self._examine(
+            working,
+            rows,
+            reconciliation_report=reconciliation,
+        )
+        if self._cancelled(session, current.id):
+            self._discard(session, current.id, created)
+            return PipelineOutcome(
+                JobState.CANCELLED, {"reason": "cancelled during examination"}
+            )
+        if examination_detail.get("enabled"):
             rows = results.list_for_job(tenant_id, current.id)
 
         # -- evidence gate ----------------------------------------------------
@@ -3400,6 +3584,10 @@ class AetrixPipeline(CorrectionPipeline):
             "criterion_adjudication": adjudication_detail,
             "criterion_gate": criterion_gate,
             "double_check": double_check,
+            "reconciliation": (
+                reconciliation.record() if reconciliation is not None else None
+            ),
+            "examination": examination_detail,
             "verification_budget": {
                 **working.verification_manifest_detail,
                 "stopped": verification_budget_stop,
@@ -3416,10 +3604,7 @@ class AetrixPipeline(CorrectionPipeline):
             "parallel_aggregation": (
                 parallel_totals.describe() if parallel_totals is not None else None
             ),
-            "page_coverage": [
-                {"code": finding.code, "blocking": finding.blocking}
-                for finding in coverage
-            ],
+            "page_coverage": coverage_detail(coverage),
             "coverage_sync": coverage_sync,
         }
 
@@ -3486,6 +3671,16 @@ class AetrixPipeline(CorrectionPipeline):
             return PipelineOutcome(JobState.REVIEW_REQUIRED, detail)
         session.commit()
 
+        if current.paper_hold:
+            # The paper itself could not be trusted (its pages are unreadable,
+            # duplicated or unprocessed).  That is a paper-level stop even when
+            # every question in isolation was accepted: the run presents the
+            # accepted decisions as evidence, but it does not finalise, so no
+            # reader can treat the paper as corrected.
+            detail["paper_hold"] = current.paper_hold
+            detail["paper_hold_reason"] = current.paper_hold_reason
+            detail["reason"] = "PAPER_HELD"
+            return PipelineOutcome(JobState.REVIEW_REQUIRED, detail)
         if review_reasons:
             return PipelineOutcome(JobState.REVIEW_REQUIRED, detail)
         return PipelineOutcome(JobState.FINALIZING, detail)
@@ -4265,12 +4460,15 @@ class AetrixPipeline(CorrectionPipeline):
                 # unlocatable page is.  Silently borrowing the marking model here
                 # would make the "independent" reading the same model that
                 # produced the marks.
-                if error.code in _RETRYABLE:
-                    raise RetryablePipelineError(str(error)) from error
                 # A page set that cannot be sent without losing a page is a fact
-                # about the pages, not about the provider: it is recorded the way
-                # an unlocatable page is, and no request was spent on it.
+                # about the pages, not about the provider, and it is deterministic:
+                # the same pages will be the same size on every attempt.  It must be
+                # classified before the retryable test, because the budget refusal
+                # carries CONFIGURATION_ERROR and would otherwise be retried until
+                # the attempts ran out instead of being recorded as unavailable.
                 image_refused = error.details.get("reason") == "IMAGE_BUDGET"
+                if not image_refused and error.code in _RETRYABLE:
+                    raise RetryablePipelineError(str(error)) from error
                 unavailable = (
                     f"IMAGE_PAYLOAD_REFUSED:{error.message[:200]}"
                     if image_refused
@@ -4292,6 +4490,18 @@ class AetrixPipeline(CorrectionPipeline):
                         "score": target.score,
                         "signals": list(target.signals),
                     }
+                    # The refusal is about particular pages, so it is recorded
+                    # with them: a reviewer sees which page could not be sent and
+                    # the limit it exceeded, instead of one sentence repeated on
+                    # every question.  The finding is question-scoped because only
+                    # this question's page set was refused.
+                    refusal = page_coverage.image_budget_finding(
+                        question_ids=(row.question_id,),
+                        pages=error.details.get("pages")
+                        or list(selection.page_indices),
+                        budget_bytes=int(error.details.get("budget_bytes") or 0),
+                    )
+                    detail["image_budget"] = refusal.detail
                 else:
                     detail["message"] = str(error)[:400]
                 working._persist_verifications(
@@ -5222,6 +5432,733 @@ class AetrixPipeline(CorrectionPipeline):
         session.commit()
         return {**counts, "enabled": True}
 
+    # -- deterministic examination ----------------------------------------
+    def _source_documents(
+        self,
+        session: Session,
+        current: CorrectionJob,
+        criteria: list[Any],
+    ) -> tuple[
+        paper_extraction.PaperExtraction | None,
+        paper_extraction.SchemeGrounding | None,
+        scheme_extraction.SchemeExtraction | None,
+    ]:
+        """Read the paper and scheme documents' own text, or report why not.
+
+        The blueprint names the exam; the documents attached to that exam are the
+        sources this comparison reads.  Only the page text ingestion already
+        stored is used — no provider, no image, no storage download.  A missing
+        question paper returns ``None`` so the caller keeps the structural
+        comparison instead of inventing a paper side.
+        """
+
+        blueprint = session.get(ExamBlueprintVersion, current.blueprint_version_id)
+        if blueprint is None:
+            return None, None
+        paper_document = session.scalar(
+            select(Document)
+            .where(
+                Document.tenant_id == current.tenant_id,
+                Document.exam_id == blueprint.exam_id,
+                Document.kind == "QUESTION_PAPER",
+            )
+            .order_by(Document.created_at.desc())
+        )
+        if paper_document is None:
+            # No question paper means no source-level comparison of either
+            # document: the scheme parser has nothing to compare against and is
+            # reported as absent rather than guessed at.
+            return None, None, None
+        scheme_document = session.scalar(
+            select(Document)
+            .where(
+                Document.tenant_id == current.tenant_id,
+                Document.exam_id == blueprint.exam_id,
+                Document.kind == "MARK_SCHEME",
+            )
+            .order_by(Document.created_at.desc())
+        )
+
+        def _pages(document: Document | None) -> list[paper_extraction.SourcePage]:
+            if document is None:
+                return []
+            rows = session.scalars(
+                select(DocumentPage)
+                .where(DocumentPage.document_id == document.id)
+                .order_by(DocumentPage.page_index)
+            )
+            return [
+                paper_extraction.SourcePage(
+                    page_index=int(page.page_index),
+                    text=page.text_excerpt,
+                    page_id=str(page.id),
+                    printed_page_number=page.printed_page_number,
+                )
+                for page in rows
+            ]
+
+        extraction = paper_extraction.extract(
+            _pages(paper_document),
+            document_id=str(paper_document.id),
+            content_hash=paper_document.sha256,
+        )
+        scheme_pages = _pages(scheme_document)
+        scheme = scheme_extraction.extract(
+            scheme_pages,
+            document_id=(
+                str(scheme_document.id) if scheme_document is not None else None
+            ),
+            content_hash=(
+                scheme_document.sha256 if scheme_document is not None else None
+            ),
+        )
+        grounding = paper_extraction.ground_scheme(scheme_pages, criteria)
+        return extraction, grounding, scheme
+
+    def _reconcile(
+        self,
+        working: _MarkingRun,
+        *,
+        leaves: list[tuple[str, int, str | None, str]],
+        criteria: list[Any],
+    ) -> reconciliation.ReconciliationReport | None:
+        """Compare the approved blueprint with the approved scheme.
+
+        The comparison is about the *documents*, so its findings are stored
+        against the blueprint and scheme versions rather than against this job.
+        Re-marking the same paper re-observes the same findings instead of
+        duplicating them, and a replacement scheme version writes its own record
+        instead of rewriting this one's history.
+        """
+
+        current = working.job
+        session = working.session
+        if not working.settings.marking.independent_examination_enabled:
+            runs.record_run(
+                session=session,
+                job=current,
+                stage=runs.STAGE_RECONCILIATION,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "independent examination is disabled by configuration"},
+            )
+            session.commit()
+            return None
+        extraction, grounding, scheme = self._source_documents(
+            session, current, criteria
+        )
+        if extraction is None or grounding is None:
+            # No question-paper document is attached to this exam, so only the
+            # structural comparison is possible.  That limit is recorded in the
+            # run detail rather than implied by an absence of findings.
+            report = examination.reconcile_scheme(leaves=leaves, criteria=criteria)
+            sources: dict[str, Any] = {"paper": None, "scheme": None}
+        else:
+            report = paper_reconciliation.reconcile_with_sources(
+                leaves=leaves,
+                criteria=criteria,
+                extraction=extraction,
+                grounding=grounding,
+                scheme=scheme,
+            )
+            sources = {
+                "paper": extraction.record(),
+                "scheme": grounding.record(),
+                "scheme_parsed": scheme.record() if scheme is not None else None,
+            }
+        paper_hash = extraction.content_hash if extraction is not None else None
+        persisted = self._persist_reconciliation(
+            session, current, report, paper_hash=paper_hash
+        )
+        effective, suppressed = self._apply_resolutions(
+            session, current, report, paper_hash=paper_hash
+        )
+        runs.record_run(
+            session=session,
+            job=current,
+            stage=runs.STAGE_RECONCILIATION,
+            outcome=runs.OUTCOME_REVIEW if effective.blocking else runs.OUTCOME_OK,
+            detail={
+                **effective.record(),
+                "persisted": persisted,
+                "sources": sources,
+                "suppressed_resolutions": suppressed,
+            },
+        )
+        session.commit()
+        return effective
+
+    def _apply_resolutions(
+        self,
+        session: Session,
+        current: CorrectionJob,
+        report: reconciliation.ReconciliationReport,
+        *,
+        paper_hash: str | None = None,
+    ) -> tuple[reconciliation.ReconciliationReport, list[dict[str, str]]]:
+        """Let a reviewer's decision affect *this* run, for these exact inputs.
+
+        Only a false positive or an accepted exception suppresses, and only a row
+        whose stored suppression key matches the inputs this run compared.  A
+        confirmed defect therefore keeps blocking, a re-ingested paper or a new
+        scheme version produces a key that matches nothing, and the finding stays
+        in history either way.
+        """
+
+        rows = session.scalars(
+            select(ReconciliationFindingRecord).where(
+                ReconciliationFindingRecord.tenant_id == current.tenant_id,
+                ReconciliationFindingRecord.scheme_version_id
+                == current.scheme_version_id,
+                ReconciliationFindingRecord.blueprint_version_id
+                == current.blueprint_version_id,
+                ReconciliationFindingRecord.disposition.in_(
+                    tuple(sorted(resolutions.SUPPRESSIVE_DISPOSITIONS))
+                ),
+            )
+        )
+        suppressed: list[dict[str, str]] = []
+        keys: set[tuple[str, str]] = set()
+        for row in rows:
+            # The identity, not just a key: a row recorded against another
+            # paper's evidence must never suppress this run's finding.
+            identity = _reconciliation_identity(
+                session,
+                current,
+                code=row.code,
+                subject=row.subject,
+                paper_hash=paper_hash,
+            )
+            if row.source_identity != identity:
+                continue
+            keys.add((row.code, row.subject))
+            suppressed.append(
+                {
+                    "finding_id": str(row.id),
+                    "code": row.code,
+                    "subject": row.subject,
+                    "disposition": str(row.disposition),
+                }
+            )
+        return reconciliation.without_suppressed(report, keys), suppressed
+
+    def _persist_reconciliation(
+        self,
+        session: Session,
+        current: CorrectionJob,
+        report: reconciliation.ReconciliationReport,
+        *,
+        paper_hash: str | None = None,
+    ) -> dict[str, int]:
+        """Store each finding once per exact source identity.
+
+        A finding that was resolved by a person keeps its resolution when the
+        *same* evidence is observed again; only the observation count and the
+        latest message are refreshed.  A changed question paper, scheme,
+        blueprint or extractor is a different identity: it gets its own row, so
+        the old dismissal stays with the evidence it was made about.
+        """
+
+        created = 0
+        updated = 0
+        for finding in report.findings:
+            subject = (
+                str(finding.question_ids[0])
+                if finding.scope == reconciliation.SCOPE_QUESTION and finding.question_ids
+                else ""
+            )
+            identity = _reconciliation_identity(
+                session,
+                current,
+                code=finding.code,
+                subject=subject,
+                paper_hash=paper_hash,
+            )
+            row = session.scalar(
+                select(ReconciliationFindingRecord).where(
+                    ReconciliationFindingRecord.tenant_id == current.tenant_id,
+                    ReconciliationFindingRecord.scheme_version_id
+                    == current.scheme_version_id,
+                    ReconciliationFindingRecord.blueprint_version_id
+                    == current.blueprint_version_id,
+                    ReconciliationFindingRecord.subject == subject,
+                    ReconciliationFindingRecord.code == finding.code,
+                    ReconciliationFindingRecord.source_identity == identity,
+                )
+            )
+            pages = [int(page) for page in finding.pages]
+            detail = dict(finding.detail)
+            if row is None:
+                session.add(
+                    ReconciliationFindingRecord(
+                        tenant_id=current.tenant_id,
+                        scheme_version_id=current.scheme_version_id,
+                        blueprint_version_id=current.blueprint_version_id,
+                        first_job_id=current.id,
+                        last_job_id=current.id,
+                        subject=subject,
+                        question_id=subject or None,
+                        code=finding.code,
+                        source_identity=identity,
+                        scope=finding.scope,
+                        severity=finding.severity,
+                        blocking=finding.blocking,
+                        message=finding.message,
+                        action=finding.action,
+                        pages=pages,
+                        detail=detail,
+                    )
+                )
+                created += 1
+                continue
+            row.last_job_id = current.id
+            row.message = finding.message
+            row.action = finding.action
+            row.severity = finding.severity
+            row.blocking = finding.blocking
+            row.pages = pages
+            row.detail = detail
+            row.observed_count = int(row.observed_count or 0) + 1
+            updated += 1
+        session.flush()
+        return {"created": created, "updated": updated}
+
+    def _examine(
+        self,
+        working: _MarkingRun,
+        rows: list[QuestionResult],
+        *,
+        reconciliation_report: reconciliation.ReconciliationReport | None,
+    ) -> dict[str, Any]:
+        """Examine every decided question against its own mathematics.
+
+        Stage order follows the mission's independence rules.  The solution is
+        produced from the question's own statement and stored first; only then
+        does the audit see the scheme's answer.  A definite disagreement keeps
+        that question in review and changes no award.  A question whose problem
+        statement cannot be read is recorded as unsupported — unavailable is not
+        agreement, and it is not a reason to withhold a sound decision.
+        """
+
+        current = working.job
+        settings = working.settings
+        session = working.session
+        if not settings.marking.independent_examination_enabled:
+            runs.record_run(
+                session=session,
+                job=current,
+                stage=runs.STAGE_EXAMINATION,
+                outcome=runs.OUTCOME_SKIPPED,
+                detail={"reason": "independent examination is disabled by configuration"},
+            )
+            session.commit()
+            return {"enabled": False}
+
+        detail: dict[str, Any] = {
+            "enabled": True,
+            "examined": 0,
+            "solved": 0,
+            "unsupported": 0,
+            "audited": 0,
+            "agreements": 0,
+            "discrepancies": 0,
+            "policy_evaluations": 0,
+            "policy_violations": 0,
+            "reconciliation_blocked": 0,
+            "reused_solutions": 0,
+            "source_questions": 0,
+            "source_incomplete": 0,
+            "source_absent": 0,
+        }
+        by_question = {str(row.question_id): row for row in rows}
+
+        # The question paper's own text is the authority for the problem
+        # statement.  The criteria's printed wording is a transcription; it is
+        # used only when no independent paper source exists for this exam.
+        paper, _grounding, _scheme = self._source_documents(
+            session,
+            current,
+            [item for group in working.criteria_by_question.values() for item in group],
+        )
+        paper_hash = paper.content_hash if paper is not None else None
+
+        # A question-scoped reconciliation disagreement withholds that question
+        # and nothing else.  It is applied on every execution, so a resumed run
+        # cannot mark a question the scheme does not agree with.
+        if reconciliation_report is not None:
+            for finding in reconciliation_report.blocking:
+                if finding.scope != reconciliation.SCOPE_QUESTION:
+                    continue
+                for question_id in finding.question_ids:
+                    row = by_question.get(str(question_id))
+                    if row is None:
+                        continue
+                    _with_concern(
+                        row,
+                        code=finding.code,
+                        severity=SEVERITY_DEFINITE,
+                        message=finding.message,
+                    )
+                    row.review_required = True
+                    row.status = status_for(ProcessingState.NEEDS_REVIEW)
+                    row.processing_state = ProcessingState.NEEDS_REVIEW.value
+                    detail["reconciliation_blocked"] += 1
+
+        awarded_ids, awarded_codes = self._awarded_criteria(session, rows)
+        # Examination is computed for every question first and published after.
+        # Publication takes the authoritative job-row lock (see
+        # ``_store_examination``); solving inside that critical section would
+        # hold the row for the whole stage and delay the worker's heartbeat.
+        # Nothing below the publication loop writes a verification result, so
+        # the lock is held only for the writes it actually protects.
+        planned: list[tuple[QuestionResult, Any]] = []
+        for row in rows:
+            if not is_scoreable(row.processing_state):
+                continue
+            source = working.criteria_by_question.get(str(row.question_id), [])
+            awarded_ids_for_row = awarded_ids.get(str(row.id), set())
+            awarded_codes_for_row = awarded_codes.get(str(row.id), set())
+            examined_criteria = tuple(
+                examination.ExaminedCriterion(
+                    criterion_id=str(item.id) if getattr(item, "id", None) else None,
+                    code=str(item.code),
+                    marks=int(item.marks or 0),
+                    description=item.description,
+                    expected_answer=item.expected_answer,
+                    award_conditions=item.award_conditions,
+                    withhold_conditions=item.withhold_conditions,
+                    source_page=item.source_page,
+                    awarded=(
+                        str(item.id) in awarded_ids_for_row
+                        if getattr(item, "id", None)
+                        else str(item.code).strip().upper() in awarded_codes_for_row
+                    ),
+                )
+                for item in source
+            )
+            transcribed = next(
+                (
+                    str(item.question_text).strip()
+                    for item in source
+                    if str(getattr(item, "question_text", "") or "").strip()
+                ),
+                None,
+            )
+            question_text = transcribed
+            source_hash: str | None = None
+            paper_question = paper.question(str(row.question_id)) if paper else None
+            if paper_question is not None:
+                detail["source_questions"] += 1
+                if paper_question.complete:
+                    question_text = paper_question.text
+                    source_hash = paper_hash
+                else:
+                    # The paper is the authority and this part of it could not be
+                    # read whole: solving the transcription instead would answer
+                    # a question the candidate may not have been asked.
+                    question_text = None
+                    detail["source_incomplete"] += 1
+            elif paper is not None and paper.trusted:
+                # A readable paper that does not contain this question: there is
+                # no source to solve from, and the reconciliation stage has
+                # already recorded the absence.
+                question_text = None
+                detail["source_absent"] += 1
+            pages = [
+                int(page.page_index)
+                for page in working._question_pages(str(row.question_id))
+            ]
+            exam = examination.examine(
+                question_id=str(row.question_id),
+                question_text=question_text,
+                criteria=examined_criteria,
+                student_answer=row.student_answer,
+                source_pages=pages,
+                # A re-execution reuses each operation whose own identity still
+                # matches, instead of re-solving mathematics it already proved.
+                cached=self._stored_examination(session, row),
+                source_hash=source_hash,
+            )
+            planned.append((row, exam))
+            detail["examined"] += 1
+            detail["reused_solutions"] += int(exam.reused_solution)
+            detail["solved"] += int(exam.solution is not None and exam.solution.solved)
+            detail["unsupported"] += int(
+                exam.solution is None
+                or exam.solution.status == independent_math.STATUS_UNSUPPORTED
+            )
+            detail["audited"] += int(exam.audit is not None)
+            detail["agreements"] += int(
+                exam.audit is not None
+                and exam.audit.status
+                in {
+                    independent_math.AUDIT_AGREES,
+                    independent_math.AUDIT_EQUIVALENT_FORM,
+                }
+            )
+            detail["policy_evaluations"] += len(exam.policies)
+            for concern in exam.concerns:
+                if concern.code == examination.CODE_SCHEME_DISCREPANCY:
+                    detail["discrepancies"] += 1
+                if concern.code == examination.CODE_POLICY_VIOLATION:
+                    detail["policy_violations"] += 1
+                _with_concern(
+                    row,
+                    code=concern.code,
+                    severity=concern.severity,
+                    message=concern.message,
+                )
+                row.review_required = True
+                row.status = status_for(ProcessingState.NEEDS_REVIEW)
+                row.processing_state = ProcessingState.NEEDS_REVIEW.value
+
+        # Short critical section.  The generation is re-read under the job-row
+        # lock for each record, and a superseded worker's work is retained as
+        # audit history rather than published.  Everything computed above is
+        # already finished, so the lock is released at the end of this loop's
+        # committing transaction instead of spanning the examination stage.
+        claimed = getattr(getattr(working, "job", None), "attempts", None)
+        for row, exam in planned:
+            # The solution and the comparison are separate records.  Storing
+            # them under distinct kinds is what keeps the blind solve blind:
+            # the audit can read a record the solving stage had already written.
+            self._store_examination(
+                session,
+                row,
+                examination.KIND_SOLUTION,
+                exam.solution_status,
+                exam.solution_record(),
+                generation=claimed,
+            )
+            self._store_examination(
+                session,
+                row,
+                examination.KIND_AUDIT,
+                _audit_status(exam),
+                exam.audit_record(),
+                generation=claimed,
+            )
+            self._store_examination(
+                session,
+                row,
+                examination.KIND_POLICY,
+                exam.policy_status,
+                exam.policy_record(),
+                generation=claimed,
+            )
+
+        runs.record_run(
+            session=session,
+            job=current,
+            stage=runs.STAGE_EXAMINATION,
+            outcome=(
+                runs.OUTCOME_REVIEW
+                if detail["discrepancies"]
+                or detail["policy_violations"]
+                or detail["reconciliation_blocked"]
+                else runs.OUTCOME_OK
+            ),
+            detail=detail,
+        )
+        session.commit()
+        return detail
+
+    def _awarded_criteria(
+        self, session: Session, rows: list[QuestionResult]
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """Which criteria were actually paid on each stored row.
+
+        A policy rule can only have been broken by an award that was made, so
+        the examination stage needs the awarded mark points, not just the marks.
+        ``criterion_id`` is the exact link; a historical row without one is
+        matched by its code.
+        """
+
+        identifiers: dict[str, set[str]] = {}
+        codes: dict[str, set[str]] = {}
+        if not rows:
+            return identifiers, codes
+        for result in session.scalars(
+            select(CriterionResult).where(
+                CriterionResult.question_result_id.in_([row.id for row in rows])
+            )
+        ):
+            if not result.awarded:
+                continue
+            key = str(result.question_result_id)
+            if result.criterion_id is not None:
+                identifiers.setdefault(key, set()).add(str(result.criterion_id))
+            codes.setdefault(key, set()).add(str(result.code).strip().upper())
+        return identifiers, codes
+
+    def _stored_examination(
+        self, session: Session, row: QuestionResult
+    ) -> examination.StoredExamination:
+        """The examination records an earlier execution stored for this question.
+
+        Nothing here decides reuse: it only hands the persisted records and the
+        identity each was produced from to the examination seam, which compares
+        them against the work about to be done.  A record with no identity is a
+        cache miss, never a silent reuse.
+        """
+
+        records = {
+            str(record.kind): record
+            for record in session.scalars(
+                select(VerificationResult).where(
+                    VerificationResult.job_id == row.job_id,
+                    VerificationResult.question_id == row.question_id,
+                    VerificationResult.kind.in_(
+                        (
+                            examination.KIND_SOLUTION,
+                            examination.KIND_AUDIT,
+                            examination.KIND_POLICY,
+                        )
+                    ),
+                )
+            )
+        }
+
+        def _identity(record: VerificationResult | None) -> str | None:
+            if record is None:
+                return None
+            value = (record.detail or {}).get("identity")
+            return str(value) if value else None
+
+        solution = records.get(examination.KIND_SOLUTION)
+        audit = records.get(examination.KIND_AUDIT)
+        policy = records.get(examination.KIND_POLICY)
+        solution_detail = (solution.detail or {}) if solution is not None else None
+        return examination.StoredExamination(
+            solution_identity=_identity(solution),
+            solution=(
+                (solution_detail or {}).get("solution")
+                if solution_detail is not None
+                else None
+            ),
+            audit_identity=_identity(audit),
+            audit=(audit.detail or {}) if audit is not None else None,
+            policy_identity=_identity(policy),
+            policy=(policy.detail or {}) if policy is not None else None,
+        )
+
+    def _store_examination(
+        self,
+        session: Session,
+        row: QuestionResult,
+        kind: str,
+        status: str,
+        payload: dict[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> bool:
+        """Store one examination record, preserving earlier attempts.
+
+        The same (job, question, kind) is updated in place, but a *new* attempt
+        — one produced from different inputs — is appended to the record's
+        history instead of replacing the previous solution.  Re-running the same
+        inputs therefore neither duplicates the record nor rewrites it.
+
+        ``generation`` is the job attempt the worker was claimed under.  Claim
+        and publication synchronise through **one authoritative row**:
+        ``JobRepository.claim_next`` increments ``attempts`` while holding
+        ``FOR UPDATE`` on ``correction_jobs``, and this method takes the same
+        lock before it reads the generation.  The two operations are therefore
+        mutually exclusive in both directions — a claim that has committed is
+        visible to the read below, and a claim that has not committed cannot
+        select this job while the lock is held.
+
+        The result row's own lock was not sufficient.  It does not block the
+        claim (different row), and a first-time insert has no result row to
+        lock at all, so a stale worker racing an uncached question could still
+        create the authoritative record.  The job lock protects the insert too.
+
+        A worker whose claim has been superseded records its work as a *stale
+        attempt* for audit and cannot publish it as the authoritative verdict.
+        Without this, the last worker to finish would win regardless of which
+        execution generation it belonged to.
+        """
+
+        # Each record now carries its own identity: the solution's excludes the
+        # scheme answer while the audit's includes it, so one changed input
+        # invalidates exactly the records it affects.
+        identity = str(payload.get("identity") or payload.get("source_hash") or "")
+        attempt = {"identity": identity, "status": status, **payload}
+
+        # Lock order is job row first, then the examination row, everywhere in
+        # the engine, so claim and publication cannot deadlock against each
+        # other.
+        authority: tuple[int, str | None] | None = None
+        if generation is not None:
+            row_locked = session.execute(
+                select(CorrectionJob.attempts, CorrectionJob.lease_owner)
+                .where(CorrectionJob.id == row.job_id)
+                .with_for_update()
+            ).first()
+            if row_locked is None:
+                # A result cannot outlive its job, so a missing job is not a
+                # reason to publish anything.
+                return False
+            authority = (int(row_locked[0]), row_locked[1])
+        existing = session.scalar(
+            select(VerificationResult)
+            .where(
+                VerificationResult.job_id == row.job_id,
+                VerificationResult.question_id == row.question_id,
+                VerificationResult.kind == kind,
+            )
+            .with_for_update()
+        )
+        stale = authority is not None and authority[0] > int(generation or 0)
+        if stale:
+            # A newer execution generation has been claimed.  Keep the older
+            # worker's work for audit, but never let it replace the verdict the
+            # current generation is entitled to publish.
+            if existing is None:
+                # Nothing is written: a stale first insert would become the
+                # authoritative result for this question.
+                return False
+            history = list((existing.detail or {}).get("attempts") or [])
+            history.append(
+                {
+                    **attempt,
+                    "stale": True,
+                    "generation": int(generation or 0),
+                    "current_generation": authority[0] if authority else None,
+                    "lease_owner": authority[1] if authority else None,
+                }
+            )
+            detail = dict(existing.detail or {})
+            detail["attempts"] = history[-10:]
+            detail["stale_attempts"] = int(detail.get("stale_attempts") or 0) + 1
+            existing.detail = detail
+            return False
+        if existing is None:
+            session.add(
+                VerificationResult(
+                    tenant_id=row.tenant_id,
+                    job_id=row.job_id,
+                    question_id=row.question_id,
+                    kind=kind,
+                    status=status,
+                    detail={
+                        **payload,
+                        "identity": identity,
+                        "attempts": [attempt],
+                    },
+                )
+            )
+            return True
+        history = list((existing.detail or {}).get("attempts") or [])
+        if not any(item.get("identity") == identity for item in history):
+            history.append(attempt)
+        existing.status = status
+        existing.detail = {
+            **payload,
+            "identity": identity,
+            "attempts": history[-10:],
+        }
+        return True
+
     def _criterion_gate(
         self,
         working: _MarkingRun,
@@ -5455,16 +6392,39 @@ class AetrixPipeline(CorrectionPipeline):
                 session.commit()
                 continue
             checked += 1
+            # Agreement is about the mark points, not only the total: two
+            # examiners can reach the same score on different criteria, and a
+            # mark paid for the wrong reason is exactly what a second opinion is
+            # meant to catch.
+            first_criteria = {
+                str(item.code).strip().upper(): bool(item.awarded)
+                for item in session.scalars(
+                    select(CriterionResult).where(
+                        CriterionResult.question_result_id == row.id
+                    )
+                )
+            }
+            second_criteria: dict[str, bool] = {}
+            for component in second.components:
+                key = _mark_point_key(component)
+                if key:
+                    second_criteria[key] = second_criteria.get(key, False) or bool(
+                        component.awarded
+                    )
+            criteria_conflicts = _criterion_award_diff(first_criteria, second_criteria)
             detail = {
                 "first_awarded": row.awarded_marks,
                 "second_awarded": second_award.normalised,
                 "max_marks": row.max_marks,
                 "second_confidence": second.confidence,
+                "first_criteria": first_criteria,
+                "second_criteria": second_criteria,
+                "criteria_conflicts": criteria_conflicts,
                 "selection": list(suspicion.reasons),
                 "raw_response": captured.value,
                 "raw_response_truncated": captured.truncated,
             }
-            if second_award.normalised == row.awarded_marks:
+            if second_award.normalised == row.awarded_marks and not criteria_conflicts:
                 self._record_double_check(session, row, status="AGREES", detail=detail)
                 session.commit()
                 continue
@@ -5475,16 +6435,20 @@ class AetrixPipeline(CorrectionPipeline):
                 for concern in (row.scheme_concerns or [])
                 if concern.get("code") != "DOUBLE_CHECK_DISAGREEMENT"
             ]
-            concerns.append(
-                {
-                    "code": "DOUBLE_CHECK_DISAGREEMENT",
-                    "message": (
-                        "An independent second marking awarded "
-                        f"{second_award.normalised} of {row.max_marks} where this run "
-                        f"awarded {row.awarded_marks}. A person decides which award stands."
-                    ),
-                }
-            )
+            if criteria_conflicts:
+                message = (
+                    "An independent second marking awarded the same "
+                    f"{second_award.normalised} of {row.max_marks} on different mark "
+                    f"points ({', '.join(criteria_conflicts)}). A person decides "
+                    "which mark points stand."
+                )
+            else:
+                message = (
+                    "An independent second marking awarded "
+                    f"{second_award.normalised} of {row.max_marks} where this run "
+                    f"awarded {row.awarded_marks}. A person decides which award stands."
+                )
+            concerns.append({"code": "DOUBLE_CHECK_DISAGREEMENT", "message": message})
             row.scheme_concerns = concerns
             row.review_required = True
             row.status = status_for(ProcessingState.NEEDS_REVIEW)

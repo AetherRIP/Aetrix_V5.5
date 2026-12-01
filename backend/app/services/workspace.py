@@ -84,23 +84,24 @@ class WorkspaceService:
         self._check(principal, workspace_id)
         tenant = principal.tenant_id
         active = [state.value for state in ACTIVE_STATES]
-        jobs = list(
-            self.session.scalars(
-                select(CorrectionJob)
+        # The student reference is joined on rather than read in a second
+        # statement: every statement is a network round trip to the database,
+        # and eight recent jobs never justify two of them.
+        recent = list(
+            self.session.execute(
+                select(CorrectionJob, Submission.student_ref)
+                .outerjoin(
+                    Submission,
+                    (Submission.id == CorrectionJob.submission_id)
+                    & (Submission.tenant_id == tenant),
+                )
                 .where(CorrectionJob.tenant_id == tenant)
                 .order_by(CorrectionJob.updated_at.desc())
                 .limit(8)
             )
         )
-        students = {
-            submission.id: submission.student_ref
-            for submission in self.session.scalars(
-                select(Submission).where(
-                    Submission.tenant_id == tenant,
-                    Submission.id.in_([job.submission_id for job in jobs]),
-                )
-            )
-        }
+        jobs = [job for job, _student_ref in recent]
+        students = {job.submission_id: ref for job, ref in recent}
         # Every figure on the dashboard is arithmetic over one workspace, and
         # each separate count is a full round trip to the database — which on this
         # deployment is the dominant cost of the request.  Asking for all six in

@@ -14,6 +14,7 @@ import { Route as MarketingRouteImport } from './routes/_marketing'
 import { Route as AppAnalyticsRouteImport } from './routes/_app.analytics'
 import { Route as AppAssignmentsRouteImport } from './routes/_app.assignments'
 import { Route as AppAssistantsRouteImport } from './routes/_app.assistants'
+import { Route as AppClassesRouteImport } from './routes/_app.classes'
 import { Route as AppClassroomRouteImport } from './routes/_app.classroom'
 import { Route as AppDashboardRouteImport } from './routes/_app.dashboard'
 import { Route as AppGradebookRouteImport } from './routes/_app.gradebook'
@@ -46,6 +47,7 @@ import { Route as AppAssistantClassesRouteImport } from './routes/_app.assistant
 import { Route as AppAssistantProgressRouteImport } from './routes/_app.assistant.progress'
 import { Route as AppAssistantTasksRouteImport } from './routes/_app.assistant.tasks'
 import { Route as AppAssistantWorkRouteImport } from './routes/_app.assistant.work'
+import { Route as AppClassesCourseIdRouteImport } from './routes/_app.classes_.$courseId'
 import { Route as AppPlatformIndexRouteImport } from './routes/_app.platform.index'
 import { Route as AppPlatformAuditRouteImport } from './routes/_app.platform.audit'
 import { Route as AppPlatformClassroomRouteImport } from './routes/_app.platform.classroom'
@@ -57,6 +59,7 @@ import { Route as AppPlatformUsersRouteImport } from './routes/_app.platform.use
 import { Route as AppPlatformWorkspacesRouteImport } from './routes/_app.platform.workspaces'
 import { Route as AppPreviewSubmissionIdRouteImport } from './routes/_app.preview.$submissionId'
 import { Route as AppSubmissionsSubmissionIdRouteImport } from './routes/_app.submissions.$submissionId'
+import { Route as AppSchemesSchemeVersionIdFindingsRouteImport } from './routes/_app.schemes.$schemeVersionId.findings'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -79,6 +82,11 @@ const AppAssignmentsRoute = AppAssignmentsRouteImport.update({
 const AppAssistantsRoute = AppAssistantsRouteImport.update({
   id: '/assistants',
   path: '/assistants',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppClassesRoute = AppClassesRouteImport.update({
+  id: '/classes',
+  path: '/classes',
   getParentRoute: () => AppRoute,
 } as any)
 const AppClassroomRoute = AppClassroomRouteImport.update({
@@ -243,6 +251,11 @@ const AppAssistantWorkRoute = AppAssistantWorkRouteImport.update({
   path: '/assistant/work',
   getParentRoute: () => AppRoute,
 } as any)
+const AppClassesCourseIdRoute = AppClassesCourseIdRouteImport.update({
+  id: '/classes_/$courseId',
+  path: '/classes/$courseId',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppPlatformIndexRoute = AppPlatformIndexRouteImport.update({
   id: '/platform/',
   path: '/platform/',
@@ -299,12 +312,19 @@ const AppSubmissionsSubmissionIdRoute =
     path: '/submissions/$submissionId',
     getParentRoute: () => AppRoute,
   } as any)
+const AppSchemesSchemeVersionIdFindingsRoute =
+  AppSchemesSchemeVersionIdFindingsRouteImport.update({
+    id: '/schemes/$schemeVersionId/findings',
+    path: '/schemes/$schemeVersionId/findings',
+    getParentRoute: () => AppRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof MarketingIndexRoute
   '/analytics': typeof AppAnalyticsRoute
   '/assignments': typeof AppAssignmentsRoute
   '/assistants': typeof AppAssistantsRoute
+  '/classes': typeof AppClassesRoute
   '/classroom': typeof AppClassroomRoute
   '/dashboard': typeof AppDashboardRoute
   '/gradebook': typeof AppGradebookRoute
@@ -335,6 +355,7 @@ export interface FileRoutesByFullPath {
   '/assistant/progress': typeof AppAssistantProgressRoute
   '/assistant/tasks': typeof AppAssistantTasksRoute
   '/assistant/work': typeof AppAssistantWorkRoute
+  '/classes/$courseId': typeof AppClassesCourseIdRoute
   '/platform/audit': typeof AppPlatformAuditRoute
   '/platform/classroom': typeof AppPlatformClassroomRoute
   '/platform/gemini': typeof AppPlatformGeminiRoute
@@ -347,12 +368,14 @@ export interface FileRoutesByFullPath {
   '/submissions/$submissionId': typeof AppSubmissionsSubmissionIdRoute
   '/assistant/': typeof AppAssistantIndexRoute
   '/platform/': typeof AppPlatformIndexRoute
+  '/schemes/$schemeVersionId/findings': typeof AppSchemesSchemeVersionIdFindingsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof MarketingIndexRoute
   '/analytics': typeof AppAnalyticsRoute
   '/assignments': typeof AppAssignmentsRoute
   '/assistants': typeof AppAssistantsRoute
+  '/classes': typeof AppClassesRoute
   '/classroom': typeof AppClassroomRoute
   '/dashboard': typeof AppDashboardRoute
   '/gradebook': typeof AppGradebookRoute
@@ -383,6 +406,7 @@ export interface FileRoutesByTo {
   '/assistant/progress': typeof AppAssistantProgressRoute
   '/assistant/tasks': typeof AppAssistantTasksRoute
   '/assistant/work': typeof AppAssistantWorkRoute
+  '/classes/$courseId': typeof AppClassesCourseIdRoute
   '/platform/audit': typeof AppPlatformAuditRoute
   '/platform/classroom': typeof AppPlatformClassroomRoute
   '/platform/gemini': typeof AppPlatformGeminiRoute
@@ -395,6 +419,7 @@ export interface FileRoutesByTo {
   '/submissions/$submissionId': typeof AppSubmissionsSubmissionIdRoute
   '/assistant': typeof AppAssistantIndexRoute
   '/platform': typeof AppPlatformIndexRoute
+  '/schemes/$schemeVersionId/findings': typeof AppSchemesSchemeVersionIdFindingsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -403,6 +428,7 @@ export interface FileRoutesById {
   '/_app/analytics': typeof AppAnalyticsRoute
   '/_app/assignments': typeof AppAssignmentsRoute
   '/_app/assistants': typeof AppAssistantsRoute
+  '/_app/classes': typeof AppClassesRoute
   '/_app/classroom': typeof AppClassroomRoute
   '/_app/dashboard': typeof AppDashboardRoute
   '/_app/gradebook': typeof AppGradebookRoute
@@ -434,6 +460,7 @@ export interface FileRoutesById {
   '/_app/assistant/progress': typeof AppAssistantProgressRoute
   '/_app/assistant/tasks': typeof AppAssistantTasksRoute
   '/_app/assistant/work': typeof AppAssistantWorkRoute
+  '/_app/classes_/$courseId': typeof AppClassesCourseIdRoute
   '/_app/platform/audit': typeof AppPlatformAuditRoute
   '/_app/platform/classroom': typeof AppPlatformClassroomRoute
   '/_app/platform/gemini': typeof AppPlatformGeminiRoute
@@ -446,6 +473,7 @@ export interface FileRoutesById {
   '/_app/submissions/$submissionId': typeof AppSubmissionsSubmissionIdRoute
   '/_app/assistant/': typeof AppAssistantIndexRoute
   '/_app/platform/': typeof AppPlatformIndexRoute
+  '/_app/schemes/$schemeVersionId/findings': typeof AppSchemesSchemeVersionIdFindingsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -454,6 +482,7 @@ export interface FileRouteTypes {
     | '/analytics'
     | '/assignments'
     | '/assistants'
+    | '/classes'
     | '/classroom'
     | '/dashboard'
     | '/gradebook'
@@ -484,6 +513,7 @@ export interface FileRouteTypes {
     | '/assistant/progress'
     | '/assistant/tasks'
     | '/assistant/work'
+    | '/classes/$courseId'
     | '/platform/audit'
     | '/platform/classroom'
     | '/platform/gemini'
@@ -496,12 +526,14 @@ export interface FileRouteTypes {
     | '/submissions/$submissionId'
     | '/assistant/'
     | '/platform/'
+    | '/schemes/$schemeVersionId/findings'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/analytics'
     | '/assignments'
     | '/assistants'
+    | '/classes'
     | '/classroom'
     | '/dashboard'
     | '/gradebook'
@@ -532,6 +564,7 @@ export interface FileRouteTypes {
     | '/assistant/progress'
     | '/assistant/tasks'
     | '/assistant/work'
+    | '/classes/$courseId'
     | '/platform/audit'
     | '/platform/classroom'
     | '/platform/gemini'
@@ -544,6 +577,7 @@ export interface FileRouteTypes {
     | '/submissions/$submissionId'
     | '/assistant'
     | '/platform'
+    | '/schemes/$schemeVersionId/findings'
   id:
     | '__root__'
     | '/_app'
@@ -551,6 +585,7 @@ export interface FileRouteTypes {
     | '/_app/analytics'
     | '/_app/assignments'
     | '/_app/assistants'
+    | '/_app/classes'
     | '/_app/classroom'
     | '/_app/dashboard'
     | '/_app/gradebook'
@@ -582,6 +617,7 @@ export interface FileRouteTypes {
     | '/_app/assistant/progress'
     | '/_app/assistant/tasks'
     | '/_app/assistant/work'
+    | '/_app/classes_/$courseId'
     | '/_app/platform/audit'
     | '/_app/platform/classroom'
     | '/_app/platform/gemini'
@@ -594,6 +630,7 @@ export interface FileRouteTypes {
     | '/_app/submissions/$submissionId'
     | '/_app/assistant/'
     | '/_app/platform/'
+    | '/_app/schemes/$schemeVersionId/findings'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -638,6 +675,13 @@ declare module '@tanstack/react-router' {
       path: '/assistants'
       fullPath: '/assistants'
       preLoaderRoute: typeof AppAssistantsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/classes': {
+      id: '/_app/classes'
+      path: '/classes'
+      fullPath: '/classes'
+      preLoaderRoute: typeof AppClassesRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/classroom': {
@@ -864,6 +908,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAssistantWorkRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/classes_/$courseId': {
+      id: '/_app/classes_/$courseId'
+      path: '/classes/$courseId'
+      fullPath: '/classes/$courseId'
+      preLoaderRoute: typeof AppClassesCourseIdRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/platform/': {
       id: '/_app/platform/'
       path: '/platform'
@@ -941,6 +992,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSubmissionsSubmissionIdRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/schemes/$schemeVersionId/findings': {
+      id: '/_app/schemes/$schemeVersionId/findings'
+      path: '/schemes/$schemeVersionId/findings'
+      fullPath: '/schemes/$schemeVersionId/findings'
+      preLoaderRoute: typeof AppSchemesSchemeVersionIdFindingsRouteImport
+      parentRoute: typeof AppRoute
+    }
   }
 }
 
@@ -948,6 +1006,7 @@ interface AppRouteChildren {
   AppAnalyticsRoute: typeof AppAnalyticsRoute
   AppAssignmentsRoute: typeof AppAssignmentsRoute
   AppAssistantsRoute: typeof AppAssistantsRoute
+  AppClassesRoute: typeof AppClassesRoute
   AppClassroomRoute: typeof AppClassroomRoute
   AppDashboardRoute: typeof AppDashboardRoute
   AppGradebookRoute: typeof AppGradebookRoute
@@ -966,6 +1025,7 @@ interface AppRouteChildren {
   AppAssistantProgressRoute: typeof AppAssistantProgressRoute
   AppAssistantTasksRoute: typeof AppAssistantTasksRoute
   AppAssistantWorkRoute: typeof AppAssistantWorkRoute
+  AppClassesCourseIdRoute: typeof AppClassesCourseIdRoute
   AppPlatformAuditRoute: typeof AppPlatformAuditRoute
   AppPlatformClassroomRoute: typeof AppPlatformClassroomRoute
   AppPlatformGeminiRoute: typeof AppPlatformGeminiRoute
@@ -978,12 +1038,14 @@ interface AppRouteChildren {
   AppSubmissionsSubmissionIdRoute: typeof AppSubmissionsSubmissionIdRoute
   AppAssistantIndexRoute: typeof AppAssistantIndexRoute
   AppPlatformIndexRoute: typeof AppPlatformIndexRoute
+  AppSchemesSchemeVersionIdFindingsRoute: typeof AppSchemesSchemeVersionIdFindingsRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
   AppAnalyticsRoute: AppAnalyticsRoute,
   AppAssignmentsRoute: AppAssignmentsRoute,
   AppAssistantsRoute: AppAssistantsRoute,
+  AppClassesRoute: AppClassesRoute,
   AppClassroomRoute: AppClassroomRoute,
   AppDashboardRoute: AppDashboardRoute,
   AppGradebookRoute: AppGradebookRoute,
@@ -1002,6 +1064,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAssistantProgressRoute: AppAssistantProgressRoute,
   AppAssistantTasksRoute: AppAssistantTasksRoute,
   AppAssistantWorkRoute: AppAssistantWorkRoute,
+  AppClassesCourseIdRoute: AppClassesCourseIdRoute,
   AppPlatformAuditRoute: AppPlatformAuditRoute,
   AppPlatformClassroomRoute: AppPlatformClassroomRoute,
   AppPlatformGeminiRoute: AppPlatformGeminiRoute,
@@ -1014,6 +1077,8 @@ const AppRouteChildren: AppRouteChildren = {
   AppSubmissionsSubmissionIdRoute: AppSubmissionsSubmissionIdRoute,
   AppAssistantIndexRoute: AppAssistantIndexRoute,
   AppPlatformIndexRoute: AppPlatformIndexRoute,
+  AppSchemesSchemeVersionIdFindingsRoute:
+    AppSchemesSchemeVersionIdFindingsRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)

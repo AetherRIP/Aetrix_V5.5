@@ -38,7 +38,6 @@ from app.core.marking_policy import (
     SECONDARY_MARKING_MODELS,
     assignment_problem,
     is_production_marking_model,
-    marking_model_problem,
 )
 from app.core.model_permissions import (
     AICapability,
@@ -89,9 +88,9 @@ def test_the_permission_matrix_matches_the_agreed_policy() -> None:
             is PermissionStatus.RESERVED
         )
 
-    # The two secondaries each hold one specialist role *and* may mark -- but only
-    # as the last resort of the route, never as an assignment (see below).
-    assert permission_for(FLASH_LITE_31, AICapability.MARKING) is PermissionStatus.ENABLED
+    # The two secondaries each hold one specialist role and may never mark: the
+    # two groups are permanently separate in both directions.
+    assert permission_for(FLASH_LITE_31, AICapability.MARKING) is PermissionStatus.DISABLED
     assert (
         permission_for(FLASH_LITE_31, AICapability.TRANSCRIPTION)
         is PermissionStatus.ENABLED
@@ -101,7 +100,7 @@ def test_the_permission_matrix_matches_the_agreed_policy() -> None:
         is PermissionStatus.DISABLED
     )
 
-    assert permission_for(FLASH_LITE_35, AICapability.MARKING) is PermissionStatus.ENABLED
+    assert permission_for(FLASH_LITE_35, AICapability.MARKING) is PermissionStatus.DISABLED
     assert (
         permission_for(FLASH_LITE_35, AICapability.INDEPENDENT_REVIEW)
         is PermissionStatus.ENABLED
@@ -142,19 +141,22 @@ def test_exactly_one_model_is_permitted_for_blind_transcription() -> None:
 
 
 @pytest.mark.parametrize("model", SECONDARIES)
-def test_a_secondary_may_mark_but_is_never_an_assignment(model: str) -> None:
-    """The tier is permitted to mark and refused as the paper's assignment."""
+def test_a_secondary_is_never_permitted_to_mark(model: str) -> None:
+    """Rule B: the secondary group may never perform primary examination."""
 
-    assert permission_for(model, AICapability.MARKING) is PermissionStatus.ENABLED
-    assert is_permitted(model, AICapability.MARKING)
-    assert marking_model_problem(model) is None
-    # It is a real marking model...
+    assert permission_for(model, AICapability.MARKING) is PermissionStatus.DISABLED
+    assert not is_permitted(model, AICapability.MARKING)
+    # The refusal names the group boundary, not merely a missing capability.
+    reason = permission_problem(model, AICapability.MARKING)
+    assert reason is not None
+    assert "secondary examiner" in reason
+    assert "permanently separate" in reason
+    assert HYDROGEN in reason
+    # It is not an assignment either.
     assert not is_production_marking_model(model)
-    # ...and it can never be what a job is created for.
     problem = assignment_problem(model)
     assert problem is not None
     assert "secondary" in problem
-    assert HYDROGEN in problem
 
     with pytest.raises(ValidationError) as error:
         ProviderSettings(model_primary=model)
@@ -162,17 +164,17 @@ def test_a_secondary_may_mark_but_is_never_an_assignment(model: str) -> None:
     assert model in str(error.value)
 
 
-def test_the_default_marking_route_is_five_models_in_declared_order() -> None:
-    """Three primaries then two secondaries: the owner's architecture."""
+def test_the_default_primary_chain_contains_only_the_primary_group() -> None:
+    """Three primaries mark; the two secondaries are their own group."""
 
     settings = ProviderSettings()
     enabled_primary = [
         entry.model for entry in settings.model_chains["primary"] if entry.enabled
     ]
 
-    assert enabled_primary == [*PRIMARIES, *SECONDARIES]
+    assert enabled_primary == list(PRIMARIES)
     assert list(MARKING_MODELS) == [*PRIMARIES, *SECONDARIES]
-    # The route starts at the highest priority primary, not at the third.
+    # The chain starts at the highest priority primary, not at the third.
     assert settings.model_primary == HYDROGEN
     assert list(SECONDARY_MARKING_MODELS) == list(SECONDARIES)
 
@@ -180,7 +182,7 @@ def test_the_default_marking_route_is_five_models_in_declared_order() -> None:
         with pytest.raises(ValidationError):
             ProviderSettings(model_primary=model)
         assert assignment_problem(model) is not None
-        assert marking_model_problem(model) is None
+        assert permission_for(model, AICapability.MARKING) is PermissionStatus.DISABLED
 
 
 # -- reserved roles cannot execute -----------------------------------------
@@ -195,9 +197,9 @@ def test_a_checker_is_named_for_its_own_role_and_never_for_marking() -> None:
     assert not is_permitted(FLASH_LITE_35, AICapability.TRANSCRIPTION)
     assert is_permitted(FLASH_LITE_35, AICapability.INDEPENDENT_REVIEW)
 
-    # A checker may also mark, but only as a fallback; it is never assigned.
+    # A checker may never mark: the groups are separate in both directions.
     for lite in (FLASH_LITE_35, FLASH_LITE_31):
-        assert permission_problem(lite, AICapability.MARKING) is None
+        assert permission_problem(lite, AICapability.MARKING) is not None
         assert assignment_problem(lite) is not None
         with pytest.raises(ValidationError):
             ProviderSettings(model_primary=lite)
@@ -205,7 +207,7 @@ def test_a_checker_is_named_for_its_own_role_and_never_for_marking() -> None:
     enabled_primary = [
         entry.model for entry in ProviderSettings().model_chains["primary"] if entry.enabled
     ]
-    assert enabled_primary == [*PRIMARIES, *SECONDARIES]
+    assert enabled_primary == list(PRIMARIES)
 
 
 def test_the_marking_model_may_be_named_for_a_specialist_role_but_not_enabled() -> None:
@@ -350,16 +352,18 @@ def test_the_policy_report_separates_active_reserved_and_disabled() -> None:
     assert report["marking_model"] == DEFAULT
     assert report["marking_models"] == list(MARKING_MODELS)
     assert report["primary_marking_models"] == list(PRIMARIES)
+    assert report["secondary_marking_models"] == list(SECONDARIES)
     assert report["specialist_roles_implemented"] is True
-    assert "five-model route" in report["note"]
+    assert "permanently separate" in report["note"]
     assert report["role_capabilities"]["review"] == "independent_review"
     assert report["purpose_capabilities"]["transcription"] == "transcription"
 
-    # Five models may mark, in route order; nothing else may.
-    assert report["permitted"]["marking"] == [*PRIMARIES, *SECONDARIES]
+    # Only the primary group may mark.  The secondary group is disabled for it.
+    assert report["permitted"]["marking"] == list(PRIMARIES)
     assert report["reserved"]["marking"] == []
     assert report["disabled"]["marking"] == [
         FLASH_REVIEW,
+        *SECONDARIES,
         PRO_PREVIEW,
     ]
 

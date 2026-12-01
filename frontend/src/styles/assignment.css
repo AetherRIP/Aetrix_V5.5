@@ -1,0 +1,349 @@
+/**
+ * Assignment management.
+ *
+ * Built on the tokens the authenticated hub already uses, so a class page and an
+ * assignment control centre read as the same application rather than a new one.
+ * The rules are additive: they do not restyle an existing component.
+ */
+
+/* Breadcrumbs: Classes → Class → Assignment */
+
+.app-breadcrumb ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--text-3);
+}
+
+.app-breadcrumb li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.app-breadcrumb li + li::before {
+  content: '→';
+  color: var(--text-3);
+  opacity: 0.6;
+}
+
+.app-breadcrumb a {
+  color: var(--text-2, var(--text));
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.app-breadcrumb a:hover,
+.app-breadcrumb a:focus-visible {
+  border-bottom-color: var(--accent);
+}
+
+.app-breadcrumb [aria-current='page'] {
+  color: var(--text);
+  font-weight: 550;
+}
+
+/* Metric grid used by the overview and the class page */
+
+.app-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.app-metric {
+  display: grid;
+  gap: 2px;
+  padding: 12px 14px;
+  background: var(--surface);
+}
+
+.app-metric__label {
+  font-size: 0.6875rem;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.app-metric__value {
+  font-size: 1.375rem;
+  line-height: 1.1;
+  color: var(--text);
+}
+
+.app-metric__note {
+  font-size: 0.6875rem;
+  color: var(--text-3);
+}
+
+/* Warnings and blockers */
+
+.app-warnings {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg-soft, var(--surface));
+}
+
+.app-warnings__title {
+  margin: 0;
+  font-size: 0.6875rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-2, var(--text-3));
+}
+
+.app-warnings__list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 0.8125rem;
+  color: var(--text-2, var(--text));
+}
+
+/* Filters */
+
+.app-filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.app-filterbar__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-filter__field {
+  display: grid;
+  gap: 4px;
+  min-width: 160px;
+}
+
+.app-filter {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-3);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.app-filter:hover {
+  color: var(--text);
+}
+
+.app-filter.is-active {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--bg-soft, transparent);
+}
+
+.app-filter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Progress */
+
+.app-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.75rem;
+}
+
+.app-progress__track {
+  position: relative;
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.app-progress__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  display: block;
+  background: var(--accent);
+  border-radius: inherit;
+}
+
+.app-progress__value {
+  color: var(--text-3);
+  min-width: 48px;
+  text-align: right;
+}
+
+/* Timeline */
+
+.app-timeline {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-timeline__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.8125rem;
+}
+
+.app-timeline__row:last-child {
+  border-bottom: 0;
+}
+
+.app-timeline__action {
+  color: var(--text);
+  font-size: 0.75rem;
+}
+
+.app-timeline__subject {
+  color: var(--text-2, var(--text));
+}
+
+.app-timeline__meta {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 0.6875rem;
+}
+
+/* Class cards */
+
+.app-grid--cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.app-class-card {
+  display: grid;
+  gap: 4px;
+  padding: 16px;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color var(--dur-fast, 120ms) ease;
+}
+
+.app-class-card:hover,
+.app-class-card:focus-visible {
+  border-color: var(--accent);
+}
+
+.app-class-card__kicker {
+  font-size: 0.625rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.app-class-card__name {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.app-class-card__section,
+.app-class-card__meta {
+  font-size: 0.75rem;
+  color: var(--text-3);
+}
+
+/* Small additions to existing components */
+
+.app-hint--block {
+  display: block;
+  margin-top: 4px;
+}
+
+.app-inline-actions--tight {
+  gap: 6px;
+}
+
+.app-split--tight {
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.app-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 0.8125rem;
+  color: var(--text-2, var(--text));
+}
+
+.app-check input {
+  accent-color: var(--accent);
+}
+
+.app-input--area {
+  min-height: 96px;
+  resize: vertical;
+  font: inherit;
+}
+
+.data-table__check {
+  width: 34px;
+  text-align: center;
+}
+
+.data-table__check input {
+  accent-color: var(--accent);
+}
+
+@media (max-width: 720px) {
+  .app-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  }
+
+  .app-timeline__meta {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  /* Seven section tabs are wider than a phone.  Scrolling the strip keeps the
+     last tabs reachable without widening the document (measured: the page was
+     656 px wide at a 379 px viewport, entirely from this row). */
+  .app-tabs {
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+
+  /* A nine-column marking table belongs in its own scroller, not under the
+     document's. */
+  .table-scroll {
+    max-width: 100%;
+    min-width: 0;
+  }
+}

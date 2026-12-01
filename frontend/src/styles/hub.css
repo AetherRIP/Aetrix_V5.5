@@ -2206,11 +2206,6 @@ a.hub-action--primary:hover > svg {
     display: none;
   }
 
-  .app-topbar__brand,
-  .app-topbar__avatar {
-    display: none;
-  }
-
   .app-topbar__theme {
     display: inline-flex;
   }
@@ -2298,6 +2293,15 @@ a.hub-action--primary:hover > svg {
 }
 
 @media (max-width: 639px) {
+  /* A phone has no room for the brand twice over: the topbar row is what pushes
+     past the viewport once the search control, the role chip and the theme
+     switch are in it.  The rail carries identity where there is a rail, so the
+     topbar copy and the account avatar are the parts to drop here. */
+  .app-topbar__brand,
+  .app-topbar__avatar {
+    display: none;
+  }
+
   .hub-hero__actions {
     flex-direction: column;
   }

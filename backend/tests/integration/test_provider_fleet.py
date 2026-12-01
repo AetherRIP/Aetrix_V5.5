@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from app.core.config import ModelQuota, get_settings
 from app.core.errors import AppError
+from app.core.marking_policy import MARKING_MODELS
 from app.db.models import (
     AuditEvent,
     ProviderCredential,
@@ -46,8 +47,15 @@ def _settings(*, rpm: int = 100, rpd: int = 5000, limits: dict[str, ModelQuota] 
         limits
         if limits is not None
         else {
+            # The marking route is five models, and the allowance guard checks
+            # every entry before a request is sent.
             model: ModelQuota(requests_per_minute=rpm, requests_per_day=rpd)
-            for model in (base.provider.model_primary, base.provider.model_review)
+            for model in (
+                *MARKING_MODELS,
+                base.provider.model_primary,
+                base.provider.model_review,
+                base.provider.model_lightweight,
+            )
         }
     )
     return base.model_copy(
@@ -229,7 +237,11 @@ def test_a_429_quarantines_one_key_and_never_leases_a_sibling(
     sent, the other pools stay untouched, and the project is not paused.
     """
 
-    settings = _settings(rpm=100)
+    # One model on the route: this test is about the key that received the 429,
+    # not about the model fallback, which has its own tests.  With other models
+    # available the loop would advance to them and the requests counted here
+    # would be fallbacks rather than a second lease of a sibling key.
+    settings = single_model_chains(_settings(rpm=100))
     keys = _register(db_session, settings, "hot-proj", 3)
     provider = FakeProvider(error=ProviderQuotaError("429 quota", status_code=429))
     service = _service(db_session, provider, settings)

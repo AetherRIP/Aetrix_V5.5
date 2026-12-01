@@ -13,12 +13,19 @@ WorkingDirectory=/opt/aetrix/current
 EnvironmentFile=/opt/aetrix/shared/.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+# The dashboard opens several widget reads at once, and every read holds a
+# connection for its own round trips.  The default 4+1 made them queue behind
+# each other, which is where the multi-second widget timings came from.  Eight
+# is below the project's 15-client session pooler (the worker keeps 4+1).
+Environment=AETRIX_DATABASE__POOL_SIZE=8
+Environment=AETRIX_DATABASE__MAX_OVERFLOW=0
 # app.main:run binds 0.0.0.0; the service binds loopback explicitly instead and
 # only the Tailscale Funnel reaches it. proxy_headers is on so the client
 # address is the real one.
 ExecStart=/opt/aetrix/current/.venv/bin/uvicorn app.main:app \
     --host 127.0.0.1 --port 8000 \
-    --proxy-headers --forwarded-allow-ips 127.0.0.1
+    --proxy-headers --forwarded-allow-ips 127.0.0.1 \
+    --timeout-graceful-shutdown 5
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=25

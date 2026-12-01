@@ -76,16 +76,25 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
 
     def _mark(q: dict) -> tuple:
         maximum = q.get("max_marks") or 0
-        awarded = q.get("awarded_marks") or 0
+        # ``None`` means no accepted award: a withheld provisional mark is not a
+        # mark, and printing it as one is how a report contradicted itself.
+        awarded = q.get("awarded_marks")
         return awarded, maximum
 
-    full = sum(1 for q in questions
+    def _outcome(q: dict) -> str:
+        return str(q.get("classification") or q.get("status") or "")
+
+    accepted = [q for q in questions if q.get("awarded_marks") is not None]
+    held = [q for q in questions if q.get("awarded_marks") is None]
+    full = sum(1 for q in accepted
                if _mark(q)[0] == _mark(q)[1] and _mark(q)[1])
-    zero = sum(1 for q in questions if _mark(q)[0] == 0)
-    partial = len(questions) - full - zero
-    review = sum(1 for q in questions if q.get("status") == "REVIEW")
+    zero = sum(1 for q in accepted if _mark(q)[0] == 0)
+    partial = len(accepted) - full - zero
+    review = sum(1 for q in held if _outcome(q) in {"REVIEW", "HUMAN_REVIEW"})
+    technical = sum(1 for q in held if _outcome(q) == "TECHNICAL_FAILURE")
+    not_processed = sum(1 for q in held if _outcome(q) == "NOT_PROCESSED")
     lost = sum(max(0, (q.get("max_marks") or 0) - (q.get("awarded_marks") or 0))
-               for q in questions)
+               for q in accepted)
 
     from .verification import partial_summary
     partial_info = partial_summary(verification)
@@ -106,7 +115,7 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
     # A partial correction must never print a percentage that reads as a score
     # for the paper: the marked subset's fraction is not the student's result.
     D.add(story, D.stat_strip(theme, styles, [
-        ("Marked only" if partial_info else "Score",
+        ("Accepted only" if partial_info else "Score",
          D.fmt_score(earned, available)),
         ("Percentage", "—" if partial_info else D.fmt_pct(percentage)),
         ("Questions", str(len(questions)) if questions else "0"),
@@ -114,15 +123,60 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
     ], tone="accent", bar_for=1))
 
     if partial_info:
+        coverage = verification.get("coverage") or {}
+        accepted_questions = int(
+            coverage.get("marked")
+            if coverage.get("marked") is not None
+            else partial_info["marked_questions"]
+        )
+        expected_questions = int(
+            coverage.get("expected")
+            if coverage.get("expected") is not None
+            else partial_info["expected_questions"]
+        )
+        awaiting = int(
+            coverage.get("requires_review")
+            if coverage.get("requires_review") is not None
+            else review
+        )
+        failed = int(coverage.get("technical_failure") or technical or 0)
+        unprocessed = int(coverage.get("not_processed") or not_processed or 0)
+        accepted_marks = verification.get("accepted_marks")
+        accepted_possible = verification.get("accepted_possible")
+        withheld_marks = int(verification.get("withheld_marks") or 0)
+        technical_marks = int(verification.get("technical_marks") or 0)
+        first = (
+            f"{accepted_questions} of {expected_questions} questions were accepted "
+            f"automatically; {awaiting} await review"
+        )
+        if failed:
+            first += f", {failed} could not be checked"
+        if unprocessed:
+            first += f", {unprocessed} were not processed"
+        lines = [first + "."]
+        if accepted_marks is not None and accepted_possible is not None:
+            second = (
+                f"The accepted questions earned {D.fmt_num(accepted_marks)} of "
+                f"{D.fmt_num(accepted_possible)} assessed marks."
+            )
+            if withheld_marks:
+                second += (
+                    f" {D.fmt_num(withheld_marks)} marks are withheld with the "
+                    "decisions awaiting review"
+                )
+                if technical_marks:
+                    second += (
+                        f", and {D.fmt_num(technical_marks)} with the technical "
+                        "failures"
+                    )
+                second += "."
+            lines.append(second)
+        lines.append(
+            "This is a DRAFT for review — not a result and not a grade."
+        )
         D.add(story, D.Spacer(1, 4))
-        D.add(story, D.callout(theme, styles, "Incomplete correction", [
-            f"Only {partial_info['marked_questions']} of "
-            f"{partial_info['expected_questions']} questions have a mark "
-            f"({partial_info['unresolved_questions']} are unmarked).",
-            f"{partial_info['unresolved_marks']} of "
-            f"{partial_info['paper_marks'] or '?'} marks were never assessed, "
-            "so this is a DRAFT for review — not a result and not a grade.",
-        ], tone="warn"))
+        D.add(story, D.callout(
+            theme, styles, "Incomplete correction", lines, tone="warn"))
 
     verdict = ("Incomplete" if partial_info
                else D.performance_word(percentage))
@@ -130,8 +184,10 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
                     "ok" if percentage is not None and percentage >= 80
                     else "warn" if percentage is not None and percentage >= 50
                     else "mute")
-    status = "Approved by teacher" if result.get("manual_override") else (
-        "Needs review" if verification.get("status") == "REVIEW" else "Verified")
+    status = ("Held as a whole paper" if verification.get("paper_hold") else
+              "Approved by teacher" if result.get("manual_override") else (
+                  "Needs review" if verification.get("status") == "REVIEW"
+                  else "Verified"))
     status_tone = ("ok" if status == "Verified"
                    else "warn" if status == "Needs review" else "info")
 
@@ -161,13 +217,24 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
         meta.append(("Classroom name", str(result["classroom_name"])))
     D.add(story, D.key_values(theme, styles, meta))
 
+    if verification.get("paper_hold"):
+        D.add(story, D.Spacer(1, 4))
+        D.add(story, D.callout(
+            theme, styles, "Whole paper held",
+            [str(verification.get("paper_hold_reason")
+                 or verification["paper_hold"])],
+            tone="warn",
+            note="The submission's own pages could not be trusted, so no part of "
+                 "this result may be released until the paper is corrected and "
+                 "marked again."))
+
     if verification.get("anomalies"):
         D.add(story, D.Spacer(1, 4))
         D.add(story, D.callout(
             theme, styles, "This correction needs a second look",
             [str(a) for a in verification["anomalies"]], tone="warn",
-            note="Verification flagged this result. Check it before the grade "
-                 "is returned."))
+            note="Verification flagged the decisions named above. The accepted "
+                 "decisions are not affected."))
 
     # ---- high-score double-check (§8/§19): never present the first result
     # as the final one. The row's earned/available/percentage ARE the final
@@ -263,20 +330,33 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
         rows, tones = [], []
         for q in questions:
             awarded, maximum = _mark(q)
-            if q.get("status") == "REVIEW":
-                state = "Unmarked - review"
-            elif maximum and awarded == maximum:
-                state = "Correct"
-            elif awarded == 0:
-                state = "No marks"
+            outcome = _outcome(q)
+            if awarded is None:
+                if outcome == "TECHNICAL_FAILURE":
+                    state = "Technical failure"
+                elif outcome == "NOT_PROCESSED":
+                    state = "Not processed"
+                else:
+                    state = "Awaiting review"
+                score = f"— / {D.fmt_num(maximum)}"
             else:
-                state = "Partial"
+                if maximum and awarded == maximum:
+                    state = "Correct"
+                elif awarded == 0:
+                    state = "No marks"
+                else:
+                    state = "Partial"
+                score = f"{D.fmt_num(awarded)} / {D.fmt_num(maximum)}"
+            comment = str(q.get("loss_reason") or (q.get("correct_method") or
+                                                    "No comment recorded"))
+            if awarded is None and q.get("provisional_awarded_marks") is not None:
+                # The provisional mark is shown as what it is: not accepted.
+                comment = (
+                    f"Provisional {D.fmt_num(q['provisional_awarded_marks'])} / "
+                    f"{D.fmt_num(maximum)}, not accepted. {comment}"
+                )
             rows.append([f"Q{D.esc(q.get('question_number', '?'))}",
-                         f"{D.fmt_num(awarded)} / {D.fmt_num(maximum)}",
-                         state,
-                         D.esc(q.get("loss_reason") or
-                               (q.get("correct_method") or
-                                "No comment recorded"))])
+                         score, state, D.esc(comment)])
             tones.append(D.status_tone(state))
         D.add(story, D.data_table(
             theme, styles,
@@ -286,16 +366,23 @@ def render_result_pdf(result: dict, *, detail: str = "standard",
             emphasis=[1]))
         # The four counts are computed from the same rows the table prints,
         # so the line can never disagree with the table above it.
-        tally = (f"{full} fully correct, {partial} with partial credit, "
-                 f"{zero} with no marks")
+        tally = (f"{len(accepted)} accepted: {full} fully correct, "
+                 f"{partial} with partial credit, {zero} with no marks")
+        withheld_line = []
         if review:
-            tally += f" ({review} held for review)"
+            withheld_line.append(f"{review} awaiting review")
+        if technical:
+            withheld_line.append(f"{technical} technical failure(s)")
+        if not_processed:
+            withheld_line.append(f"{not_processed} not processed")
+        if withheld_line:
+            tally += ". Withheld: " + ", ".join(withheld_line)
         D.add(story, D.Spacer(1, 1.6))
         D.add(story, D.note(theme, styles,
                             f"{tally}. {D.fmt_num(lost)} "
                             f"{'mark' if lost == 1 else 'marks'} lost in total "
-                            "across "
-                            f"{_count(len(questions), 'question')}."))
+                            "across the accepted "
+                            f"{_count(len(accepted), 'question')}."))
 
     # ---- one block per question, with the full marking detail --------------
     if detail == "detailed" and questions:
@@ -338,21 +425,35 @@ def _question_block(theme, styles, q: dict):
 
     from ..reporting import design as D
 
-    awarded = q.get("awarded_marks") or 0
     maximum = q.get("max_marks") or 0
-    if q.get("status") == "REVIEW":
-        state, tone = "Unmarked - review", "warn"
-    elif maximum and awarded == maximum:
-        state, tone = "Correct", "ok"
-    elif awarded == 0:
-        state, tone = "No marks", "err"
+    awarded = q.get("awarded_marks")
+    outcome = str(q.get("classification") or q.get("status") or "")
+    if awarded is None:
+        if outcome == "TECHNICAL_FAILURE":
+            state, tone = "Technical failure — not assessed", "err"
+        elif outcome == "NOT_PROCESSED":
+            state, tone = "Not processed", "warn"
+        else:
+            state, tone = "Awaiting review — not accepted", "warn"
+        if q.get("provisional_awarded_marks") is None:
+            score_text = f"<b>— / {D.fmt_num(maximum)}</b> not assessed"
+        else:
+            score_text = (
+                f"<b>— / {D.fmt_num(maximum)}</b> held "
+                f"(provisional {D.fmt_num(q['provisional_awarded_marks'])})"
+            )
     else:
-        state, tone = "Partial", "warn"
+        score_text = f"<b>{D.fmt_num(awarded)} / {D.fmt_num(maximum)}</b> marks"
+        if maximum and awarded == maximum:
+            state, tone = "Correct", "ok"
+        elif awarded == 0:
+            state, tone = "No marks", "err"
+        else:
+            state, tone = "Partial", "warn"
 
     head = D._left(Table(
         [[Paragraph(f"Q{D.esc(q.get('question_number', '?'))}", styles["h3"]),
-          Paragraph(f"<b>{D.fmt_num(awarded)} / {D.fmt_num(maximum)}</b> "
-                    f"marks", styles["cell"])]],
+          Paragraph(score_text, styles["cell"])]],
         colWidths=[theme.width * 0.5, theme.width * 0.5]))
     head.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),

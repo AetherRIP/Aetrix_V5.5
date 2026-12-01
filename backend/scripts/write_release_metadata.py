@@ -55,11 +55,14 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--commit")
     parser.add_argument("--release")
+    #: Set when the artifact was cut from a working tree rather than a commit.
+    #: The installed release has no ``.git``, so it cannot discover this itself.
+    parser.add_argument("--working-tree-dirty", action="store_true")
     arguments = parser.parse_args()
 
     commit = arguments.commit or _git("rev-parse", "HEAD") or "unknown"
     subject = _git("log", "-1", "--pretty=%s") or ""
-    dirty = bool(_git("status", "--porcelain"))
+    dirty = arguments.working_tree_dirty or bool(_git("status", "--porcelain"))
     payload = {
         "commit": commit,
         "commit_short": commit[:9],

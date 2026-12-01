@@ -312,6 +312,8 @@ class TestApprovalPath:
             state="COMPLETED",
             record_version=0,
             result_source=None,
+            paper_hold=None,
+            paper_hold_reason=None,
             criterion_adjudication_status="REQUIRED" if required else "NOT_REQUIRED",
         )
         blueprint = SimpleNamespace(

@@ -202,6 +202,24 @@ function Identity({ value }: { value: SystemStatusState }) {
         <dt>Environment</dt>
         <dd>{data?.environment ?? '—'}</dd>
       </div>
+      <div>
+        <dt>Release</dt>
+        <dd className="mono">{data?.release ?? 'not reported'}</dd>
+      </div>
+      <div>
+        <dt>Commit</dt>
+        <dd className="mono">{data?.commit ?? 'not reported'}</dd>
+      </div>
+      <div>
+        <dt>Built</dt>
+        <dd className="mono">
+          {data?.built_at ? `${data.built_at} UTC` : 'not reported'}
+        </dd>
+      </div>
+      <div>
+        <dt>Migration</dt>
+        <dd className="mono">{data?.migration_head ?? 'not reported'}</dd>
+      </div>
     </dl>
   )
 }

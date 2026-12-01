@@ -212,8 +212,13 @@ def _settings(*, chain: list[ModelChainEntry], max_attempts: int = 2, review_cha
         update={
             "model_chains": {
                 "primary": chain,
+                # The review chain is the secondary group only: a primary model
+                # may never be configured as the secondary examiner.
                 "review": review_chain
-                or [ModelChainEntry(model=REVIEW_MODEL), ModelChainEntry(model="gemini-3.6-flash")],
+                or [
+                    ModelChainEntry(model=REVIEW_MODEL),
+                    ModelChainEntry(model="gemini-3.5-flash-lite"),
+                ],
                 "lightweight": [ModelChainEntry(model=MODEL_A)],
             },
             "max_attempts": max_attempts,
@@ -656,28 +661,56 @@ def test_a_model_with_no_available_credential_is_skipped_without_a_fake_attempt(
 
 
 def test_a_role_with_no_permitted_model_refuses_instead_of_calling_one() -> None:
-    """The review role names models the permission table does not permit.
+    """A review chain naming a primary refuses; it does not borrow it.
 
-    ``gemini-3.1-pro-preview`` is disabled and the marking model is only
-    reserved for review, so nothing in the chain may answer.  The refusal must
-    happen before a credential is leased, and it must not borrow the marking
-    model to keep the stage running.
+    Rule A: a primary examiner model is only RESERVED for independent review, so
+    it may not answer there.  The settings are built by ``model_copy`` because
+    the validated configuration already refuses this chain; the test proves the
+    routing boundary refuses it too, before a credential is leased.
     """
 
-    provider = ScriptedProvider({REVIEW_MODEL: ["{}"], MODEL_A: ["{}"]})
+    provider = ScriptedProvider({MODEL_C: ["{}"], MODEL_A: ["{}"]})
     usage = FakeUsage()
+    chain = [ModelChainEntry(model=MODEL_A)]
     service = _service(
         provider,
-        chain=[ModelChainEntry(model=MODEL_A)],
+        chain=chain,
+        # MODEL_C is a primary model: never a secondary examiner.
+        settings=_settings(
+            chain=chain,
+            review_chain=[ModelChainEntry(model=MODEL_C)],
+        ),
         usage=usage,
         role="review",
     )
 
     with pytest.raises(AppError) as error:
-        _call(service)
+        service.call(
+            tenant_id=TENANT,
+            purpose="double_check",
+            prompt_id="aetrix_v5_5_double_check",
+        )
 
     assert error.value.code.value == "CONFIGURATION_ERROR"
     assert "review" in error.value.message
+    assert MODEL_C in error.value.message
+    assert error.value.details["chain"] == [MODEL_C]
+    assert provider.calls == []
+    assert usage.rows == []
+
+
+def test_a_marking_purpose_cannot_run_on_the_review_chain() -> None:
+    """Rule B by purpose: marking work never executes on the secondary chain."""
+
+    provider = ScriptedProvider({MODEL_A: ["{}"]})
+    usage = FakeUsage()
+    service = _service(provider, chain=CHAIN_AB, usage=usage, role="review")
+
+    with pytest.raises(AppError) as error:
+        _call(service)  # purpose="marking"
+
+    assert error.value.code.value == "CONFIGURATION_ERROR"
+    assert "primary examiner group" in error.value.message
     assert provider.calls == []
     assert usage.rows == []
 
@@ -732,14 +765,21 @@ def test_an_explicit_marking_model_reports_the_models_it_attempted() -> None:
 
 
 def test_a_lite_saved_selection_cannot_become_the_reviewer() -> None:
-    """A saved Lite row may mark, but it may not review.
+    """The blind reader may not review: one model, one independent reading.
 
-    The secondary tier is permitted for marking only.  For the independent-review
-    capability the Lite selection is considered and refused, the refusal names it
-    with its status, and no request is sent.
+    ``gemini-3.1-flash-lite`` is permitted for transcription only.  For the
+    independent-review capability the selection is considered and refused, the
+    refusal names it with its status, and no request is sent.
     """
 
-    service = _service(ScriptedProvider({}), chain=CHAIN_AB)
+    service = _service(
+        ScriptedProvider({}),
+        chain=CHAIN_AB,
+        settings=_settings(
+            chain=CHAIN_AB,
+            review_chain=[ModelChainEntry(model=REVIEW_MODEL)],
+        ),
+    )
     service.session = SimpleNamespace(  # type: ignore[assignment]
         scalar=lambda *_args, **_kwargs: SimpleNamespace(model=DISABLED_MODEL)
     )
@@ -747,18 +787,20 @@ def test_a_lite_saved_selection_cannot_become_the_reviewer() -> None:
     with pytest.raises(AppError) as error:
         service.model_chain("review")
 
-    # It is considered (it is a real model now), and refused for this capability.
+    # It is considered, and refused for this capability: a secondary model may
+    # not supply both the blind reading and the review.
     assert DISABLED_MODEL in error.value.details["chain"]
     assert f"{DISABLED_MODEL} (DISABLED)" in error.value.message
-    assert MODEL_A in error.value.message
     assert "independent_review" in error.value.message
+    assert "cannot run" in error.value.message
 
 
-def test_a_lite_entry_is_on_the_route_and_an_unregistered_model_is_not() -> None:
-    """The suffix no longer disqualifies a marking entry; registration does.
+def test_a_secondary_entry_is_refused_for_primary_and_an_unregistered_model_is_not() -> None:
+    """Registration is required, and group membership is required with it.
 
-    A Lite id that is a registered secondary model is part of the marking route.
-    An unregistered id is refused, and refusing it must not silently substitute.
+    A registered Lite model is a secondary examiner: it is refused for the
+    primary chain.  An unregistered id is refused too, and refusing it must not
+    silently substitute another model.
     """
 
     service = _service(
@@ -766,12 +808,15 @@ def test_a_lite_entry_is_on_the_route_and_an_unregistered_model_is_not() -> None
         chain=[ModelChainEntry(model=DISABLED_MODEL), ModelChainEntry(model=MODEL_B)],
     )
 
-    chain = [entry.model for entry in service.model_chain("primary")]
+    # A secondary model can never be part of primary examination, and an
+    # unregistered id is never passed to the provider.  With both entries
+    # refused the chain is empty, and the service refuses instead of quietly
+    # substituting the environment's default marking model.
+    with pytest.raises(AppError) as error:
+        service.model_chain("primary")
 
-    # The secondary tier is a real marking entry now...
-    assert DISABLED_MODEL in chain
-    # ...and a model the registry does not know is never passed to the provider.
-    assert MODEL_B not in chain
+    assert DISABLED_MODEL in error.value.message
+    assert MODEL_B not in error.value.message
 
 
 def test_a_disabled_entry_is_skipped_and_order_is_preserved() -> None:

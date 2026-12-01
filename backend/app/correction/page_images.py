@@ -21,7 +21,7 @@ import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 #: The smallest scale worth sending to a reader of handwriting.  Below this the
 #: digits stop being legible, and an illegible page is worse than a refused one:
@@ -156,21 +156,37 @@ def fit_page_images(
     if total <= budget:
         return FittedImages(pages, "image/png", "PNG", 1.0, None, total)
 
-    with Image.open(io.BytesIO(pages[0])) as probe:
-        width, height = probe.size
+    # A page that cannot be decoded is refused here, as a fact about the pages.
+    # Letting PIL's own error escape aborted the whole run for one unreadable
+    # page, instead of recording that question as unavailable and sending it to a
+    # person the way every other unreadable page is handled.
+    try:
+        with Image.open(io.BytesIO(pages[0])) as probe:
+            width, height = probe.size
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        raise ImageBudgetError(
+            "a page image could not be decoded, so no page could be dropped to "
+            f"fit the budget ({error})"
+        ) from error
     for scale in _SCALES:
         size = (max(1, int(width * scale)), max(1, int(height * scale)))
         for quality in _QUALITIES:
-            encoded = tuple(
-                _encode_page(
-                    page,
-                    size,
-                    quality,
-                    key=page_keys[index] if page_keys else None,
-                    cache=cache,
+            try:
+                encoded = tuple(
+                    _encode_page(
+                        page,
+                        size,
+                        quality,
+                        key=page_keys[index] if page_keys else None,
+                        cache=cache,
+                    )
+                    for index, page in enumerate(pages)
                 )
-                for index, page in enumerate(pages)
-            )
+            except (UnidentifiedImageError, OSError, ValueError) as error:
+                raise ImageBudgetError(
+                    "a page image could not be decoded, so no page could be "
+                    f"dropped to fit the budget ({error})"
+                ) from error
             encoded_total = _total(encoded)
             if encoded_total <= budget:
                 return FittedImages(

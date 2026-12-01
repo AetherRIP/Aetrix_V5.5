@@ -31,6 +31,7 @@ from ..core.config import Settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.security import Principal
+from ..correction import decision
 from ..db.models import (
     ClassroomCourseworkLink,
     ClassroomGradePublication,
@@ -147,9 +148,19 @@ class ClassroomGradeService:
                 "This submission has no correction job yet.",
             )
         rows = self._result_rows(tenant_id, job.id)
-        decided = [row for row in rows if row.status != "EXCLUDED"]
+        in_scope = [row for row in rows if row.status != "EXCLUDED"]
+        # Only accepted decisions are a grade.  A withheld provisional award is
+        # evidence for a reviewer, so summing every stored row (as this function
+        # used to) published marks no decision had accepted.  The maximum stays
+        # the paper's own total, because the denominator does not shrink when a
+        # decision is withheld.
+        classified = [
+            (row, decision.classify(row, floor=self.settings.marking.min_confidence))
+            for row in in_scope
+        ]
+        decided = [row for row, outcome in classified if outcome["classification"] == "ACCEPTED"]
         total = sum((row.awarded_marks for row in decided), 0)
-        maximum = sum((row.max_marks for row in decided), 0)
+        maximum = sum((row.max_marks for row in in_scope), 0)
         uncertain = [
             {
                 "question_id": row.question_id,
@@ -157,10 +168,20 @@ class ClassroomGradeService:
                 "review_required": row.review_required,
                 "awarded_marks": row.awarded_marks,
                 "max_marks": row.max_marks,
+                "classification": outcome["classification"],
             }
-            for row in decided
-            if row.status in UNCERTAIN_STATUSES or row.review_required
+            for row, outcome in classified
+            if outcome["classification"] != "ACCEPTED"
         ]
+        if job.paper_hold:
+            return (
+                job,
+                _money(total),
+                _money(maximum),
+                uncertain,
+                "The whole paper is held (" + str(job.paper_hold) + "), so its "
+                "result cannot be approved or published.",
+            )
         if job.state != "COMPLETED":
             return (
                 job,

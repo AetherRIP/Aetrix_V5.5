@@ -1,15 +1,16 @@
-"""The five-model marking route, driven through the real provider call path.
+"""The primary marking chain, driven through the real provider call path.
 
 Every test here calls ``ProviderCallService.call`` -- the method the correction
-worker's marking stage uses -- with the real five-model route configured and a
+worker's marking stage uses -- with the real primary chain configured and a
 scripted provider.  The assertions read the requests the provider actually
 received and the usage rows the service actually wrote, so a fallback that did
 not happen cannot pass, and a run that kept calling models after a success cannot
 pass either.
 
-Scenarios follow the mission's Phase 8.2: first primary succeeds, second, third,
-secondary, and all five failing.  The simulated failures are provider responses;
-they prove the routing, not Google's availability.
+Scenarios: first primary succeeds, second, third, and every primary failing.
+The last case is the group boundary: primary exhaustion must fail safely and
+must never call a secondary model.  The simulated failures are provider
+responses; they prove the routing, not Google's availability.
 """
 
 from __future__ import annotations
@@ -20,7 +21,11 @@ from types import SimpleNamespace
 import pytest
 from app.core.config import ModelChainEntry, ProviderSettings, get_settings
 from app.core.errors import AppError, ErrorCode
-from app.core.marking_policy import MARKING_MODELS
+from app.core.marking_policy import (
+    MARKING_MODELS,
+    PRIMARY_MARKING_MODELS,
+    SECONDARY_MARKING_MODELS,
+)
 from app.providers.base import LLMResponse, TokenUsage
 from app.providers.circuit_breaker import CircuitBreaker
 from app.providers.errors import (
@@ -38,7 +43,11 @@ FLASH_38 = "gemini-3.8-flash"
 FLASH_36 = "gemini-3.6-flash"
 LITE_35 = "gemini-3.5-flash-lite"
 LITE_31 = "gemini-3.1-flash-lite"
-ROUTE = [HYDROGEN, FLASH_38, FLASH_36, LITE_35, LITE_31]
+#: The primary group.  This is the only chain a marking call may walk.
+ROUTE = [HYDROGEN, FLASH_38, FLASH_36]
+#: The secondary group.  It reviews and checks; it never marks and is never a
+#: primary fallback.
+SECONDARY = [LITE_35, LITE_31]
 
 
 class ScriptedProvider:
@@ -188,8 +197,10 @@ def _mark(service, model=HYDROGEN):
     )
 
 
-def test_the_route_is_the_five_models_in_declared_order() -> None:
-    assert list(MARKING_MODELS) == ROUTE
+def test_the_two_groups_are_separate_and_ordered() -> None:
+    assert list(MARKING_MODELS) == [*ROUTE, *SECONDARY]
+    assert list(PRIMARY_MARKING_MODELS) == ROUTE
+    assert list(SECONDARY_MARKING_MODELS) == SECONDARY
 
 
 def test_scenario_a_the_first_primary_succeeds_and_nothing_else_is_called() -> None:
@@ -248,38 +259,16 @@ def test_scenario_c_the_third_primary_answers() -> None:
     assert LITE_35 not in provider.calls
 
 
-def test_scenario_d_the_secondary_tier_answers_after_every_primary_failed() -> None:
+def test_scenario_d_primary_exhaustion_never_falls_into_the_secondary_group() -> None:
+    """Rule B: even with every primary down, no secondary model is called."""
+
     provider = ScriptedProvider(
         {
             HYDROGEN: [ProviderServerError("down", status_code=503)],
             FLASH_38: [ProviderServerError("down", status_code=503)],
             FLASH_36: [ProviderServerError("down", status_code=504)],
             LITE_35: ["{}"],
-        }
-    )
-    usage = FakeUsage()
-    service = _service(provider, usage=usage)
-
-    result = _mark(service)
-
-    assert provider.calls == [HYDROGEN, FLASH_38, FLASH_36, LITE_35]
-    assert result.response.model == LITE_35
-    # The tier that answered is recorded, not merely the model id.
-    assert result.model_group == "SECONDARY"
-    assert result.models_attempted == (HYDROGEN, FLASH_38, FLASH_36, LITE_35)
-    # 3.1 Flash Lite was never needed.
-    assert LITE_31 not in provider.calls
-    assert len(usage.rows) == 4
-
-
-def test_scenario_e_all_five_failing_fails_safely_with_five_attempts() -> None:
-    provider = ScriptedProvider(
-        {
-            HYDROGEN: [ProviderServerError("down", status_code=503)],
-            FLASH_38: [ProviderServerError("down", status_code=503)],
-            FLASH_36: [ProviderServerError("down", status_code=503)],
-            LITE_35: [ProviderServerError("down", status_code=503)],
-            LITE_31: [ProviderServerError("down", status_code=503)],
+            LITE_31: ["{}"],
         }
     )
     usage = FakeUsage()
@@ -288,9 +277,33 @@ def test_scenario_e_all_five_failing_fails_safely_with_five_attempts() -> None:
     with pytest.raises(AppError) as error:
         _mark(service)
 
-    # Five model attempts, and no sixth.
+    # The secondary group is untouched, even though both models could answer.
     assert provider.calls == ROUTE
-    assert len(usage.rows) == 5
+    assert LITE_35 not in provider.calls
+    assert LITE_31 not in provider.calls
+    assert error.value.code is ErrorCode.PROVIDER_UNAVAILABLE
+    assert error.value.details["attempted"] == ROUTE
+    assert error.value.details["attempted_groups"] == {
+        HYDROGEN: "PRIMARY",
+        FLASH_38: "PRIMARY",
+        FLASH_36: "PRIMARY",
+    }
+    assert len(usage.rows) == 3
+
+
+def test_scenario_e_all_primaries_failing_fails_safely() -> None:
+    provider = ScriptedProvider(
+        {model: [ProviderServerError("down", status_code=503)] for model in ROUTE}
+    )
+    usage = FakeUsage()
+    service = _service(provider, usage=usage)
+
+    with pytest.raises(AppError) as error:
+        _mark(service)
+
+    # Three primary attempts, and no fourth of any kind.
+    assert provider.calls == ROUTE
+    assert len(usage.rows) == 3
     assert all(row["success"] is False for row in usage.rows)
 
     assert error.value.code is ErrorCode.PROVIDER_UNAVAILABLE
@@ -299,8 +312,6 @@ def test_scenario_e_all_five_failing_fails_safely_with_five_attempts() -> None:
         HYDROGEN: "PRIMARY",
         FLASH_38: "PRIMARY",
         FLASH_36: "PRIMARY",
-        LITE_35: "SECONDARY",
-        LITE_31: "SECONDARY",
     }
     # The refusal is explicit that nothing was marked.
     assert "Nothing was marked" in error.value.message
@@ -416,72 +427,93 @@ def test_an_assigned_model_earlier_than_the_route_start_is_refused() -> None:
     assert provider.calls == []
 
 
+@pytest.mark.parametrize("model", SECONDARY)
+def test_an_arbitrary_secondary_id_cannot_start_primary_examination(
+    model: str,
+) -> None:
+    """Rule B at the request boundary: naming a secondary cannot bypass it.
+
+    ``call(model=...)`` is how the pipeline names a paper's assigned model.  A
+    secondary id passed here must be refused before any credential or request,
+    even though the caller supplied it explicitly.
+    """
+
+    provider = ScriptedProvider({model: ["{}"]})
+    usage = FakeUsage()
+    service = _service(provider, usage=usage)
+
+    with pytest.raises(AppError) as error:
+        _mark(service, model=model)
+
+    assert error.value.code is ErrorCode.CONFIGURATION_ERROR
+    assert "permanently separate" in error.value.message
+    assert provider.calls == []
+    assert usage.rows == []
+
+
 # -- the request ceiling -----------------------------------------------------
 
 
-def test_the_declared_ceiling_covers_every_model_and_the_one_retry() -> None:
-    """Six requests: five model opportunities plus the single transient retry."""
+def test_the_declared_ceiling_covers_every_primary_and_the_one_retry() -> None:
+    """Six requests: three primary opportunities, one retry and headroom."""
 
     assert ProviderSettings.model_fields["max_requests_per_operation"].default == 6
     report = request_policy_report(_settings())
 
     assert report["max_requests_per_operation"] >= 6
     assert report["route_models"] == ROUTE
-    assert report["route_length"] == 5
+    assert report["route_length"] == 3
     assert report["transient_retries_per_operation"] == 1
-    assert report["maximum_requests_per_operation"] == 6
+    # Three model opportunities plus the single retry: four requests at most.
+    assert report["maximum_requests_per_operation"] == 4
     assert report["degraded"] is False
 
 
 def test_a_ceiling_below_the_route_is_reported_as_degraded() -> None:
-    """Three requests cannot run five models, and the page is told so."""
+    """Two requests cannot run three primary models, and the page is told so."""
 
-    report = request_policy_report(_settings(budget=3))
+    report = request_policy_report(_settings(budget=2))
 
     assert report["degraded"] is True
-    assert "below the 5 models" in report["degraded_reason"]
-    assert report["maximum_requests_per_operation"] == 3
+    assert "below the 3 models" in report["degraded_reason"]
+    assert report["maximum_requests_per_operation"] == 2
 
 
-def test_scenario_e_the_second_secondary_answers_after_the_first_failed() -> None:
-    """Both Lite models are reachable, and the route stops at the first answer."""
+def test_the_secondary_chain_is_never_reached_by_a_marking_call() -> None:
+    """Both Lite models are reachable and both stay unused by marking."""
 
     provider = ScriptedProvider(
         {
             HYDROGEN: [ProviderServerError("down", status_code=503)],
             FLASH_38: [ProviderServerError("down", status_code=503)],
             FLASH_36: [ProviderServerError("down", status_code=503)],
-            LITE_35: [ProviderServerError("down", status_code=503)],
+            LITE_35: ["{}"],
             LITE_31: ["{}"],
         }
     )
     usage = FakeUsage()
     service = _service(provider, usage=usage)
 
-    result = _mark(service)
+    with pytest.raises(AppError):
+        _mark(service)
 
     assert provider.calls == ROUTE
-    assert result.response.model == LITE_31
-    assert result.model_group == "SECONDARY"
-    assert result.models_attempted == tuple(ROUTE)
-    assert len(usage.rows) == 5
-    assert usage.rows[-1]["routing_decision"] == "SUCCESS"
-    assert [row["success"] for row in usage.rows] == [False] * 4 + [True]
+    assert all(row["success"] is False for row in usage.rows)
 
 
-def test_scenario_g_the_operation_sends_six_requests_and_never_seven() -> None:
-    """Five models each get one request; the last one also spends the retry.
+def test_the_last_primary_retries_then_stops_within_the_primary_group() -> None:
+    """Three primaries, one retry on the last, and then an honest failure.
 
-    A 5xx on a model with somewhere to go advances the route immediately, so the
-    four earlier models cost one request each.  The fifth has nowhere to go, so it
-    uses the operation's single transient retry.  Six requests, six ledger rows,
-    and the seventh is refused by the ceiling rather than attempted.
+    A 5xx on a model with somewhere to go advances the chain immediately, so the
+    first two models cost one request each.  The third has nowhere to go inside
+    its group, so it uses the operation's single transient retry.  Four requests,
+    four ledger rows, and the group ends there -- no secondary model is tried.
     """
 
     script: dict[str, list[object]] = {
         model: [ProviderServerError("down", status_code=503)] for model in ROUTE
     }
-    script[LITE_31] = [ProviderServerError("down", status_code=503)] * 2
+    script[FLASH_36] = [ProviderServerError("down", status_code=503)] * 2
     provider = ScriptedProvider(script)
     usage = FakeUsage()
     service = _service(provider, usage=usage, attempts=2)
@@ -489,17 +521,16 @@ def test_scenario_g_the_operation_sends_six_requests_and_never_seven() -> None:
     with pytest.raises(AppError) as error:
         _mark(service)
 
-    assert provider.calls == [HYDROGEN, FLASH_38, FLASH_36, LITE_35, LITE_31, LITE_31]
-    assert len(provider.calls) == 6
-    assert len(usage.rows) == 6
+    assert provider.calls == [HYDROGEN, FLASH_38, FLASH_36, FLASH_36]
+    assert len(provider.calls) == 4
+    assert len(usage.rows) == 4
     assert [row["routing_decision"] for row in usage.rows] == [
-        "NEXT_MODEL",
-        "NEXT_MODEL",
         "NEXT_MODEL",
         "NEXT_MODEL",
         "RETRY_SAME_MODEL",
         "STOP",
     ]
+    assert LITE_35 not in provider.calls
     assert error.value.details["max_requests_per_operation"] == 6
     assert error.value.details["unreached"] == []
 
@@ -531,10 +562,10 @@ def test_the_retry_does_not_consume_a_model_opportunity() -> None:
 
 
 def test_a_retry_may_not_spend_a_request_a_remaining_model_needs() -> None:
-    """At a ceiling of five the retry is refused, so the route can finish.
+    """At a ceiling of three the retry is refused, so the chain can finish.
 
     This is the defect the mission found: a retry taken before the models behind
-    it had been tried is what left the Lite tier unreached.
+    it had been tried is what left a later primary unreached.
     """
 
     provider = ScriptedProvider(
@@ -547,7 +578,7 @@ def test_a_retry_may_not_spend_a_request_a_remaining_model_needs() -> None:
         }
     )
     usage = FakeUsage()
-    service = _service(provider, usage=usage, budget=5, attempts=2)
+    service = _service(provider, usage=usage, budget=3, attempts=2)
 
     result = _mark(service)
 
@@ -563,16 +594,16 @@ def test_a_spent_ceiling_reports_unreached_models_without_claiming_attempts() ->
         {model: [ProviderServerError("down", status_code=503)] for model in ROUTE}
     )
     usage = FakeUsage()
-    service = _service(provider, usage=usage, budget=3)
+    service = _service(provider, usage=usage, budget=2)
 
     with pytest.raises(AppError) as error:
         _mark(service)
 
-    assert provider.calls == [HYDROGEN, FLASH_38, FLASH_36]
-    assert error.value.details["attempted"] == [HYDROGEN, FLASH_38, FLASH_36]
-    assert error.value.details["unreached"] == [LITE_35, LITE_31]
+    assert provider.calls == [HYDROGEN, FLASH_38]
+    assert error.value.details["attempted"] == [HYDROGEN, FLASH_38]
+    assert error.value.details["unreached"] == [FLASH_36]
     assert "Not reached" in error.value.message
-    assert LITE_35 in error.value.message
+    assert FLASH_36 in error.value.message
 
 
 @pytest.mark.parametrize("assigned", [FLASH_38, FLASH_36])

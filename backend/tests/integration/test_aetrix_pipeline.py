@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 
 import pytest
 from app.core.config import get_settings
 from app.core.security import Principal
+from app.correction import examination
 from app.correction.aetrix.pipeline import AetrixPipeline
 from app.correction.processing import STATUS_TO_STATE, ensure_consistent
 from app.correction.scheme_criteria import criteria_rules_hash
@@ -229,7 +231,25 @@ def test_a_full_run_persists_one_mark_per_leaf_question(
     # One criterion result per printed component the reply claimed: 1a has two
     # (M1, A1), 1b three (M1, M2, A1) and 2 two (M1, A1).
     assert db_session.scalar(select(func.count()).select_from(CriterionResult)) == 7
-    assert db_session.scalar(select(func.count()).select_from(VerificationResult)) == 3
+    # Each question keeps its own verification record plus the three independent
+    # examination records (blind solve, scheme audit, marking-policy audit).
+    # Counting the kinds rather than the total makes a lost or duplicated record
+    # visible instead of hiding behind one number.
+    kinds = Counter(
+        kind
+        for kind in db_session.scalars(select(VerificationResult.kind))
+    )
+    assert kinds[examination.KIND_SOLUTION] == 3
+    assert kinds[examination.KIND_AUDIT] == 3
+    assert kinds[examination.KIND_POLICY] == 3
+    assert sum(kinds.values()) == 12
+    unexpected = set(kinds) - {
+        examination.KIND_SOLUTION,
+        examination.KIND_AUDIT,
+        examination.KIND_POLICY,
+    }
+    # One further record per question is the marking verification itself.
+    assert len(unexpected) == 1 and kinds[next(iter(unexpected))] == 3
 
 
 def test_the_maximum_mark_is_never_exceeded_or_clamped(

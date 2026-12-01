@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..core.errors import AppError, ErrorCode
 from ..core.security import Principal
+from ..correction import acceptance
 from ..correction.processing import effective_state, is_scoreable
 from ..db.models import (
     Assignment,
@@ -110,19 +111,57 @@ def assemble_result(
     the stored result or the approved blueprint the job was marked against.
     """
     totals = read.totals
-    in_scope = [row for row in read.questions if row.status != "EXCLUDED"]
-    undecided = [row for row in in_scope if not _decided(row)]
-    unresolved_marks = sum(row.max_marks for row in undecided)
 
+    def classification_of(row: QuestionResultRead) -> str:
+        """The row's own acceptance outcome, falling back for older readers."""
+        found = str((row.acceptance or {}).get("classification") or "")
+        if found in acceptance.ROW_CLASSIFICATIONS:
+            return found
+        return acceptance.ACCEPTED if _decided(row) else acceptance.HUMAN_REVIEW
+
+    accepted_marks = 0
+    accepted_possible = 0
+    withheld_marks = 0
+    technical_marks = 0
+    contradicted: list[str] = []
     questions = []
     for row in sorted(read.questions, key=lambda item: _sort_key(item.question_id)):
-        decided = _decided(row)
+        classification = classification_of(row)
+        is_accepted = classification == acceptance.ACCEPTED
+        if is_accepted:
+            accepted_marks += row.awarded_marks
+            accepted_possible += row.max_marks
+        elif classification == acceptance.TECHNICAL_FAILURE:
+            technical_marks += row.max_marks
+            if (row.verification or {}).get("contradicted"):
+                contradicted.append(row.question_id)
+        else:
+            withheld_marks += row.max_marks
+            if (row.verification or {}).get("contradicted"):
+                contradicted.append(row.question_id)
         questions.append(
             {
                 "question_number": row.question_id,
                 "max_marks": row.max_marks,
-                "awarded_marks": row.awarded_marks,
-                "status": "MARKED" if decided else "REVIEW",
+                # The accepted award, or nothing.  A provisional mark is stored
+                # under its own key: presenting it as the mark would show a
+                # withheld decision as though a teacher could rely on it.
+                "awarded_marks": row.awarded_marks if is_accepted else None,
+                "provisional_awarded_marks": (
+                    None if is_accepted else row.awarded_marks
+                ),
+                "classification": classification,
+                # ``MARKED``/``REVIEW`` stay the per-question status V5's report
+                # reads; ``classification`` carries the finer acceptance outcome
+                # so a technical failure is never printed as a review request.
+                "status": (
+                    "MARKED"
+                    if is_accepted
+                    else "REVIEW"
+                    if classification == acceptance.HUMAN_REVIEW
+                    else classification
+                ),
+                "review_reasons": list((row.acceptance or {}).get("reasons") or []),
                 "student_answer": row.student_answer,
                 "working_summary": row.working_summary,
                 "correct_method": _scheme_text(scheme_criteria.get(row.question_id, [])),
@@ -141,6 +180,13 @@ def assemble_result(
     #: in V5's verification callout: that callout says verification flagged the
     #: result, which is only true when a check actually did.
     notes: list[str] = []
+    if read.paper_hold:
+        notes.append(
+            "The whole paper is held: "
+            + (read.paper_hold_reason or read.paper_hold)
+            + " Accepted decisions are listed, but nothing may be released until "
+            "the paper is corrected and marked again."
+        )
     if not totals.approved:
         notes.append(
             "No teacher has approved this result, so this document is a draft "
@@ -153,23 +199,26 @@ def assemble_result(
         )
 
     anomalies: list[str] = []
-    if read.verification_status == "VERIFICATION_FAILED":
+    if contradicted:
+        # Name the decisions, not the paper: one contradicted check no longer
+        # describes every answer on the script.
         anomalies.append(
-            "A verification check contradicted an award, so a person has to "
-            "decide before this result can be approved."
+            "An independent verification check contradicted the award on "
+            + ", ".join(f"Q{question_id}" for question_id in contradicted)
+            + ". Those decisions, and only those, are withheld for review."
         )
     elif read.verification_status == "REVIEW_REQUIRED":
         anomalies.append(
-            "Verification requires a person to decide before this result can be "
-            "approved."
+            "Some decisions still need a person before this result can be "
+            "approved. The accepted decisions above stand as they are."
         )
 
     status = (
         "VERIFIED" if totals.complete and not anomalies and not notes else "REVIEW"
     )
     percentage = (
-        round(totals.awarded / totals.total * 100, 1)
-        if totals.complete and totals.total
+        round(accepted_marks / accepted_possible * 100, 1)
+        if totals.complete and accepted_possible
         else None
     )
 
@@ -194,10 +243,21 @@ def assemble_result(
             "coverage": {
                 "marked": totals.decided,
                 "expected": totals.scoreable,
-                "requires_review": totals.review_required,
+                "requires_review": totals.human_review,
+                "technical_failure": totals.technical_failure,
+                "not_processed": totals.not_processed,
             },
-            "unresolved_marks": unresolved_marks,
+            # Marks no accepted decision accounts for: withheld for a person, or
+            # waiting on a check the engine owes.  They are not "assessed": the
+            # accepted subtotal is what was assessed and accepted.
+            "unresolved_marks": withheld_marks + technical_marks,
+            "accepted_marks": accepted_marks,
+            "accepted_possible": accepted_possible,
+            "withheld_marks": withheld_marks,
+            "technical_marks": technical_marks,
             "paper_total_marks": blueprint_total_marks,
+            "paper_hold": read.paper_hold,
+            "paper_hold_reason": read.paper_hold_reason,
             "earned": totals.awarded,
             "available": totals.total,
             "status": status,

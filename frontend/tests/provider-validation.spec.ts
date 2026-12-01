@@ -1,5 +1,6 @@
 import { expect, test } from './support/fixtures'
 import type { Page } from '@playwright/test'
+import { waitForHydration } from './support/hydration'
 
 /**
  * The Validate action on the Gemini fleet screen.
@@ -122,9 +123,15 @@ async function open(page: Page, answer: Record<string, unknown>) {
 
   const response = await page.goto('/platform/gemini', { waitUntil: 'load' })
   expect(response?.status()).toBe(200)
-  await page.getByText('API keys', { exact: true }).first().click()
-  const row = page.locator('.gem-table tbody tr').first()
+  await waitForHydration(page)
+  // Each registered key is its own pool tile; the fingerprint is on the tile and
+  // Validate acts on that one pool, so the tile is the row under test.
+  await page.getByRole('tab', { name: 'API keys' }).click()
+  const row = page.locator('.gem-pool').first()
   await expect(row).toContainText(KEY.key_fingerprint)
+  // The per-key actions live in the tile's "Pool detail" disclosure, so a probe
+  // only exists once the reader has opened that tile.
+  await row.getByText('Pool detail').click()
   return row
 }
 

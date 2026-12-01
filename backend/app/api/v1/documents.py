@@ -11,6 +11,7 @@ from ...core.config import Settings, get_settings
 from ...core.errors import AppError, ErrorCode
 from ...core.security import Principal, ensure_exam_manager
 from ...db.models import Document
+from ...db.repositories import SubmissionRepository
 from ...db.session import get_db_session
 from ...documents.extraction_jobs import ExtractionJobService
 from ...documents.extraction_view import job_detail, job_read
@@ -37,6 +38,7 @@ from ...schemas.documents import (
     SchemeVersionRead,
 )
 from ...schemas.extraction import ExtractionJobAccepted, ExtractionJobDetailRead
+from ...services.assignment_control import queue_event_driven_correction
 from ...services.blueprint_overrides import BlueprintOverrideService
 from ...services.provider_calls import ProviderCallService
 from ...services.scheme_criteria import SchemeCriteriaService
@@ -89,6 +91,17 @@ async def upload_submission_document(
         declared_mime=content_type,
         data=data,
     )
+    # A stored script is the event automation waits for.  The hook is a no-op
+    # unless this assignment opted in, and it never raises into the upload: the
+    # file is already stored and must not be lost because a sweep failed.
+    submission = SubmissionRepository(session).get(principal.tenant_id, submission_id)
+    if submission is not None:
+        queue_event_driven_correction(
+            session,
+            settings,
+            tenant_id=principal.tenant_id,
+            assignment_id=submission.assignment_id,
+        )
     return _document_read(service, document, principal.tenant_id)
 
 

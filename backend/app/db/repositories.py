@@ -547,6 +547,8 @@ class AssignmentRepository:
         classroom_allocation_id: uuid.UUID | None = None,
         course_id: str | None = None,
         class_name: str | None = None,
+        status: str = "PUBLISHED",
+        published_at: datetime | None = None,
     ) -> Assignment:
         assignment = Assignment(
             tenant_id=tenant_id,
@@ -560,6 +562,8 @@ class AssignmentRepository:
             classroom_allocation_id=classroom_allocation_id,
             course_id=course_id,
             class_name=class_name,
+            status=status,
+            published_at=published_at,
         )
         self.session.add(assignment)
         self.session.flush()
@@ -578,18 +582,23 @@ class SubmissionRepository:
         )
 
     def list_for_assignment(
-        self, tenant_id: uuid.UUID, assignment_id: uuid.UUID
+        self,
+        tenant_id: uuid.UUID,
+        assignment_id: uuid.UUID,
+        *,
+        limit: int | None = None,
     ) -> list[Submission]:
-        return list(
-            self.session.scalars(
-                select(Submission)
-                .where(
-                    Submission.tenant_id == tenant_id,
-                    Submission.assignment_id == assignment_id,
-                )
-                .order_by(Submission.created_at.desc())
+        statement = (
+            select(Submission)
+            .where(
+                Submission.tenant_id == tenant_id,
+                Submission.assignment_id == assignment_id,
             )
+            .order_by(Submission.created_at.desc())
         )
+        if limit is not None:
+            statement = statement.limit(limit)
+        return list(self.session.scalars(statement))
 
     def create(
         self,
@@ -650,6 +659,42 @@ class JobRepository:
                 CorrectionJob.tenant_id == tenant_id,
                 CorrectionJob.idempotency_key == idempotency_key,
             )
+        )
+
+    def active_for_inputs(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        submission_id: uuid.UUID,
+        scheme_version_id: uuid.UUID,
+        blueprint_version_id: uuid.UUID,
+        submission_hash: str,
+    ) -> CorrectionJob | None:
+        """A run of these exact inputs that is still in flight.
+
+        A second request that differs only in its idempotency key would otherwise
+        start a parallel run for the same script, spending the same provider
+        requests twice.  Only in-flight states count: a failed or reviewed run is
+        finished history, and retrying it is a deliberate act.
+        """
+
+        return self.session.scalar(
+            select(CorrectionJob)
+            .where(
+                CorrectionJob.tenant_id == tenant_id,
+                CorrectionJob.submission_id == submission_id,
+                CorrectionJob.scheme_version_id == scheme_version_id,
+                CorrectionJob.blueprint_version_id == blueprint_version_id,
+                CorrectionJob.state.not_in(
+                    ("COMPLETED", "CANCELLED", "FAILED", "REVIEW_REQUIRED")
+                ),
+                or_(
+                    CorrectionJob.input_content_hash.is_(None),
+                    CorrectionJob.input_content_hash == submission_hash,
+                ),
+            )
+            .order_by(CorrectionJob.created_at.desc())
+            .limit(1)
         )
 
     def recoveries_of(

@@ -27,10 +27,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ..correction.transcription import TRANSCRIPTION_REQUEST_MAX_PAGES
 from .marking_policy import (
-    MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
+    SECONDARY_MARKING_MODELS,
     assignment_problem,
+    marking_group,
     marking_model_problem,
 )
 from .model_permissions import (
@@ -336,26 +337,26 @@ MODEL_CHAIN_ROLES = ("primary", "review", "lightweight")
 def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
     """The production chains.
 
-    ``primary`` is the marking route, in the owner's declared order: the three
-    primary models, then the two secondary models as the last resort.  A paper is
-    assigned to one primary; the rest of the route is walked only when a model
-    cannot produce a usable response for a recoverable *provider* reason (a
-    timeout, a 5xx, an empty or truncated reply, output that will not satisfy the
-    correction schema).  A valid reply that the engine's evidence or mathematics
-    then rejects never becomes a fallback: that is a finding about the marking
-    and it goes to review.
+    ``primary`` is the primary-examination chain, in the owner's declared order:
+    the three primary models and nothing else.  A paper is assigned to one of
+    them; the rest of the chain is walked only when a model cannot produce a
+    usable response for a recoverable *provider* reason (a timeout, a 5xx, an
+    empty or truncated reply, output that will not satisfy the correction
+    schema).  The walk stops at the end of the primary group: it never continues
+    into the secondary models.  A valid reply that the engine's evidence or
+    mathematics then rejects never becomes a fallback either: that is a finding
+    about the marking and it goes to review.
 
     ``ProviderSettings`` validates this list against
-    :data:`app.core.marking_policy.MARKING_MODELS` at boot: a reordered, extended
-    or duplicated route is refused rather than silently used.
+    :data:`app.core.marking_policy.PRIMARY_MARKING_MODELS` at boot: a reordered,
+    extended or duplicated chain, or one naming a secondary model, is refused
+    rather than silently used.
 
-    ``review`` is the independent evidence checker, used only by the optional
-    double check and the blind transcription.  It names the two secondary models.
-    They are also the last resort of the marking route, so a paper one of them
-    marked is *not* an independent reading of that paper; Aetrix decides that
-    from the ledger (``transcription.classify_independence``), records it as a
-    prompt check rather than an independent one, and never presents it as
-    independent.
+    ``review`` is the secondary-examination chain: the independent evidence
+    checker and the blind transcription reader, used only by the optional double
+    check, criterion adjudication and transcription.  It names the two secondary
+    models and no primary model may be configured here.  A secondary model never
+    marks a paper, so the ledger's independence check cannot see one that did.
 
     ``lightweight`` is the blind transcription reader: extraction and reading
     work, performed by ``gemini-3.1-flash-lite``.
@@ -374,7 +375,13 @@ def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
             ModelChainEntry(model="gemini-4-hydrogen", thinking_level="high"),
             ModelChainEntry(model="gemini-3.8-flash", timeout_seconds=300.0),
             ModelChainEntry(model="gemini-3.6-flash", timeout_seconds=300.0),
-            # Secondary tier: last resort, never an assignment.
+        ],
+        # The evidence checker first; the blind reader after it.  A review call
+        # takes the first, a transcription call skips it and takes the second,
+        # because each entry is filtered by the capability of the call.  This is
+        # the secondary group's own chain; it is never a continuation of the
+        # primary chain.
+        "review": [
             ModelChainEntry(
                 model="gemini-3.5-flash-lite",
                 timeout_seconds=180.0,
@@ -382,13 +389,6 @@ def _default_model_chains() -> dict[str, list[ModelChainEntry]]:
                 # block is omitted for it instead of rediscovering the 400.
                 thinking_config_unsupported=True,
             ),
-            ModelChainEntry(model="gemini-3.1-flash-lite", timeout_seconds=180.0),
-        ],
-        # The evidence checker first; the blind reader after it.  A review call
-        # takes the first, a transcription call skips it and takes the second,
-        # because each entry is filtered by the capability of the call.
-        "review": [
-            ModelChainEntry(model="gemini-3.5-flash-lite", timeout_seconds=180.0),
             ModelChainEntry(model="gemini-3.1-flash-lite", timeout_seconds=180.0),
         ],
         "lightweight": [
@@ -499,10 +499,10 @@ class ProviderSettings(BaseModel):
     #: The hard ceiling on real HTTP requests one logical operation may send,
     #: across every model in its chain.  Attempt budgets multiply inside a chain;
     #: this is the number that does not.  Six is the declared ceiling: one
-    #: request for each of the five marking models, plus one transient retry.
-    #: A lower value cannot silently truncate the route -- ``_marking_route_
-    #: capacity`` warns at boot and the fleet overview reports the deployment as
-    #: degraded -- but six is the value that lets a fallback reach the Lite tier.
+    #: request for each of the three primary models, one transient retry, and
+    #: headroom for a future primary.  A lower value cannot silently truncate a
+    #: chain -- ``_marking_route_capacity`` warns at boot and the fleet overview
+    #: reports the deployment as degraded.
     max_requests_per_operation: int = Field(default=6, ge=1, le=8)
     #: Consecutive transient failures for one (provider, model) that open the
     #: breaker.  A 5xx is a property of the model, not of one key.
@@ -517,6 +517,11 @@ class ProviderSettings(BaseModel):
     #: the ledger records no cost rather than inventing one.
     model_rates: dict[str, dict[str, float]] = Field(
         default_factory=lambda: {
+            # Google's Gemini API pricing page, standard tier, read 2026-11-29:
+            # $1.50 input and $7.50 output (thinking tokens bill as output) per
+            # million tokens, flat across Hydrogen's 1M context, with implicit
+            # cached input at $0.075.  Aetrix sends standard-tier requests only.
+            "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cached": 0.075},
             "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cached": 0.075},
             "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cached": 0.075},
             "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "cached": 0.03},
@@ -532,13 +537,17 @@ class ProviderSettings(BaseModel):
         Four facts are checked at boot rather than discovered during a paid run:
 
         * the assigned model is an assignable primary;
-        * every enabled route entry is a verified marking model;
-        * the enabled entries follow the declared route order, with no duplicate
-          and no sixth model;
-        * the assignment is present in the route, so a job can always walk it.
+        * every enabled chain entry is a **primary** model — the secondary group
+          is a separate examination role and may never be configured here;
+        * the enabled entries follow the primary order, with no duplicate;
+        * the assignment is present in the chain, so a job can always walk it;
+        * no non-marking chain names a primary model, so a primary can never be
+          selected as the secondary examiner.
 
         Ordering is enforced rather than assumed because the order *is* the
-        architecture: 4 Hydrogen, 3.8 Flash, 3.6 Flash, then the two Lite models.
+        architecture: 4 Hydrogen, 3.8 Flash, 3.6 Flash.  Fallback stays inside
+        this group; when it is exhausted the operation fails and is recorded as
+        unavailable rather than crossing into the secondary models.
         """
 
         problem = assignment_problem(self.model_primary)
@@ -552,11 +561,19 @@ class ProviderSettings(BaseModel):
         if not enabled:
             raise ValueError(
                 "The primary (marking) model chain has no enabled entry. Configure "
-                f"the marking route: {', '.join(MARKING_MODELS)}."
+                f"the primary models: {', '.join(PRIMARY_MARKING_MODELS)}."
             )
 
         route = [entry.model for entry in enabled]
         for model in route:
+            if marking_group(model) != "PRIMARY":
+                raise ValueError(
+                    f"The primary (marking) model chain names {model!r}, which is a "
+                    "secondary examiner model. The two groups are permanently "
+                    "separate: a secondary model never performs primary "
+                    "examination, initial marking or a primary fallback. Primary "
+                    f"models: {', '.join(PRIMARY_MARKING_MODELS)}."
+                )
             problem = marking_model_problem(model)
             if problem is not None:
                 raise ValueError(
@@ -568,19 +585,13 @@ class ProviderSettings(BaseModel):
                     f"The primary (marking) model chain names {model!r} more than "
                     "once; a marking operation visits each model at most once."
                 )
-            if model not in MARKING_MODELS:
-                raise ValueError(
-                    f"The primary (marking) model chain names {model!r}, which is "
-                    f"not on the declared route. The route is "
-                    f"{', '.join(MARKING_MODELS)}."
-                )
 
-        positions = [MARKING_MODELS.index(model) for model in route]
+        positions = [PRIMARY_MARKING_MODELS.index(model) for model in route]
         if positions != sorted(positions):
             raise ValueError(
                 "The primary (marking) model chain is out of order. The declared "
-                f"route is {', '.join(MARKING_MODELS)}; a fallback may only move "
-                "forward through it."
+                f"order is {', '.join(PRIMARY_MARKING_MODELS)}; a fallback may "
+                "only move forward through it."
             )
 
         if not any(model in PRIMARY_MARKING_MODELS for model in route):
@@ -615,6 +626,14 @@ class ProviderSettings(BaseModel):
                     f"Model chain {role!r} has no enabled entry, so its role could "
                     "never run. Enable the model the role should use."
                 )
+            for entry in entries:
+                if marking_group(entry.model) == "PRIMARY":
+                    raise ValueError(
+                        f"Model chain {role!r} names {entry.model!r}, a primary "
+                        "examiner model. Primary models may never perform "
+                        "secondary examination or checking work; the secondary "
+                        f"group is {', '.join(SECONDARY_MARKING_MODELS)}."
+                    )
 
         # The per-role environment fallbacks are read when no database selection
         # exists, so they are policy-checked too.  A disabled value here could
@@ -635,12 +654,13 @@ class ProviderSettings(BaseModel):
     def _marking_route_capacity(self) -> ProviderSettings:
         """Say out loud when the request ceiling can only run part of the route.
 
-        Five models each get one opportunity and the operation gets one further
-        transient retry, so six requests is the declared ceiling.  A deployment
-        configured lower than the number of enabled route entries would stop
-        mid-route with an eligible model never tried.  That is a real reduction
-        in capability, so it is logged at boot and reported to administrators as
-        degraded -- it must not masquerade as a fully available five-model route.
+        Each primary model gets one opportunity and the operation gets one
+        further transient retry, so the declared ceiling covers the whole primary
+        group.  A deployment configured lower than the number of enabled primary
+        chain entries would stop mid-route with an eligible model never tried.
+        That is a real reduction in capability, so it is logged at boot and
+        reported to administrators as degraded -- it must not masquerade as a
+        fully available primary chain.
         """
 
         capacity = len(
@@ -925,6 +945,13 @@ class MarkingSettings(BaseModel):
     double_check_enabled: bool = False
     double_check_min_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     double_check_max_questions: int = Field(default=8, ge=0, le=50)
+    #: The deterministic examination stage: reconcile the approved paper with its
+    #: approved scheme, solve each question from its own statement, audit the
+    #: scheme's answer against that solution and apply the accuracy rules the
+    #: scheme states.  It calls no provider, so it is on by default; an operator
+    #: can turn it off to reproduce a run without the stage, and the run then
+    #: records that it was skipped rather than looking as though it passed.
+    independent_examination_enabled: bool = True
     #: A blind second reading of a question's answer, compared with the answer the
     #: marking pass extracted.  Off by default because it costs a request per
     #: selected question; a difference goes to a person and never rewrites anything.

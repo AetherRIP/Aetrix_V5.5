@@ -33,8 +33,17 @@ def release_metadata() -> dict[str, Any]:
 
 
 def release_field(name: str) -> str | None:
+    """One field of the metadata, or ``None`` when it cannot be trusted.
+
+    A malformed file is a reason to claim nothing, not a reason to serve the
+    ``repr`` of a container: only a scalar becomes an identity string.
+    """
+
     value = release_metadata().get(name)
-    return str(value) if value not in (None, "") else None
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 __all__ = ["METADATA_FILENAME", "release_field", "release_metadata"]

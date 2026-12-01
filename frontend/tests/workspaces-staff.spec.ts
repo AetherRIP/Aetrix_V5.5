@@ -213,7 +213,7 @@ test.describe('class staff assignment', () => {
     await open(page, 404)
 
     const staff = page.locator('.ws-staff').first()
-    await expect(staff).toContainText('needs the newer engine')
+    await expect(staff).toContainText('Not shown by this engine build')
     await expect(staff.getByRole('button', { name: 'Manage staff…' })).toHaveCount(0)
   })
 

@@ -24,6 +24,7 @@ from app.core.marking_policy import (
     is_production_marking_model,
     marking_model_problem,
 )
+from app.providers.pricing import rate_for
 from app.services.model_catalogue import (
     marking_policy_report,
     selected_model,
@@ -44,17 +45,58 @@ def _chains(route: list[str]) -> dict[str, list[ModelChainEntry]]:
     }
 
 
-def test_the_default_marking_route_is_five_models_in_declared_order() -> None:
+def test_the_default_primary_chain_is_the_three_primaries() -> None:
+    """The primary chain contains the primary group and nothing else."""
+
     settings = ProviderSettings()
 
     enabled = [entry.model for entry in settings.model_chains["primary"] if entry.enabled]
-    assert enabled == ROUTE
-    assert tuple(ROUTE) == MARKING_MODELS
+    assert enabled == list(PRIMARIES)
+    assert list(MARKING_MODELS) == [*PRIMARIES, *SECONDARIES]
     assert list(PRIMARY_MARKING_MODELS) == list(PRIMARIES)
     assert list(SECONDARY_MARKING_MODELS) == list(SECONDARIES)
+    # The secondary group has its own chain and is not a continuation.
+    review = [entry.model for entry in settings.model_chains["review"] if entry.enabled]
+    assert "gemini-4-hydrogen" not in review
+    assert "gemini-3.8-flash" not in review
+    assert "gemini-3.6-flash" not in review
     # The route starts at the highest priority primary, not at the third.
     assert settings.model_primary == "gemini-4-hydrogen"
     assert settings.model_primary == PRODUCTION_MARKING_MODEL
+
+
+def test_every_model_the_chains_name_has_a_configured_rate() -> None:
+    """An unpriced model hides its own spend.
+
+    ``estimate_cost`` answers ``None`` for a model with no usable entry in
+    ``provider.model_rates``, and the ledger stores that as ``COST_UNKNOWN`` with
+    a ``NULL`` cost instead of refusing the call: the work succeeds and the money
+    becomes invisible.  The marking route is not the only place a model is named
+    — the review and lightweight roles name models in their own chains — so a
+    chain change is enough to introduce an unpriced call.  Every enabled entry of
+    every chain, and every model on the marking route, must therefore have a
+    rate; dropping one must fail here rather than surface later as uncosted
+    usage rows.
+    """
+
+    settings = get_settings()
+    chains = settings.provider.model_chains
+    for role in ("primary", "review", "lightweight"):
+        assert chains.get(role), f"the {role} chain names no model"
+
+    named = {entry.model for entries in chains.values() for entry in entries if entry.enabled}
+    named |= set(MARKING_MODELS)
+
+    missing = sorted(model for model in named if rate_for(settings, model) is None)
+    assert not missing, (
+        "models with no usable provider.model_rates entry, whose requests would "
+        f"be recorded as COST_UNKNOWN: {missing}"
+    )
+    for model in sorted(named):
+        rate = rate_for(settings, model)
+        assert rate is not None
+        assert rate.input_per_million > 0, model
+        assert rate.output_per_million > 0, model
 
 
 def test_all_five_are_marking_models_and_only_three_are_assignable() -> None:
@@ -82,11 +124,11 @@ def test_a_lightweight_id_outside_the_route_is_still_refused() -> None:
     assert not is_production_marking_model("gemini-4-hydrogen-preview")
 
 
-def test_configuration_accepts_the_declared_route() -> None:
-    settings = ProviderSettings(model_chains=_chains(ROUTE))
+def test_configuration_accepts_the_declared_primary_chain() -> None:
+    settings = ProviderSettings(model_chains=_chains(list(PRIMARIES)))
 
     enabled = [entry.model for entry in settings.model_chains["primary"] if entry.enabled]
-    assert enabled == ROUTE
+    assert enabled == list(PRIMARIES)
 
 
 def test_configuration_refuses_assigning_a_paper_to_a_secondary() -> None:
@@ -112,11 +154,23 @@ def test_configuration_refuses_a_reordered_route() -> None:
 def test_configuration_refuses_a_model_outside_the_route() -> None:
     with pytest.raises(ValidationError) as error:
         ProviderSettings(
-            model_chains=_chains([*ROUTE, "gemini-3.1-pro-preview"])
+            model_chains=_chains([*PRIMARIES, "gemini-3.1-pro-preview"])
         )
 
     message = str(error.value)
     assert "gemini-3.1-pro-preview" in message
+
+
+def test_configuration_refuses_a_secondary_model_in_the_primary_chain() -> None:
+    """Rule B: a secondary model may never be configured to mark."""
+
+    with pytest.raises(ValidationError) as error:
+        ProviderSettings(model_chains=_chains([*PRIMARIES, SECONDARIES[0]]))
+
+    message = str(error.value)
+    assert SECONDARIES[0] in message
+    assert "secondary examiner" in message
+    assert "permanently separate" in message
 
 
 def test_configuration_refuses_the_same_model_twice() -> None:
@@ -142,14 +196,16 @@ def test_configuration_refuses_a_route_that_drops_the_assigned_model() -> None:
     assert "does not include it" in message
 
 
-def test_configuration_refuses_a_route_with_no_primary() -> None:
+def test_configuration_refuses_a_primary_chain_of_only_secondaries() -> None:
     with pytest.raises(ValidationError) as error:
         ProviderSettings(
             model_primary="gemini-3.6-flash",
             model_chains=_chains(list(SECONDARIES)),
         )
 
-    assert "no primary model" in str(error.value)
+    message = str(error.value)
+    assert "secondary examiner" in message
+    assert SECONDARIES[0] in message
 
 
 def test_a_legacy_saved_secondary_selection_is_refused_before_marking() -> None:
@@ -198,8 +254,10 @@ def test_the_admin_policy_report_names_both_tiers_and_the_route() -> None:
     assert report["assignable_models"] == list(PRIMARIES)
     assert report["primary_models"] == list(PRIMARIES)
     assert report["secondary_models"] == list(SECONDARIES)
-    assert report["route"] == ROUTE
-    assert report["primary_chain"] == ROUTE
+    # ``route`` is the primary walk, not a combined five-model list.
+    assert report["route"] == list(PRIMARIES)
+    assert report["primary_chain"] == list(PRIMARIES)
     assert report["enforced"] is True
-    assert "secondary tier" in report["note"]
+    assert "secondary examiners" in report["note"]
+    assert "never receives a primary fallback" in report["note"]
     assert report["note"].count("gemini-") >= 5

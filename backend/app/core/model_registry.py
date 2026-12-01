@@ -287,12 +287,10 @@ REGISTRY: dict[str, RegisteredModel] = {
 #: These are the models a paper may be *assigned* to.
 PRIMARY_ORDER: tuple[str, ...] = tuple(model.model_id for model in PRIMARY_MODELS)
 
-#: The secondary marking models in declared priority order.  They are the last
-#: resort of the marking route: a secondary model is reached only after every
-#: primary has failed a recoverable provider check.  A paper is never assigned
-#: to one, and a secondary model that marks a paper is no longer independent of
-#: it for the evidence/transcription checks (``transcription.classify_independence``
-#: reads the ledger and reaches exactly that conclusion).
+#: The secondary marking models in declared priority order.  They are a
+#: separate group, not a lower tier of the primary route: a secondary model
+#: performs independent review, checking and disagreement resolution, and may
+#: never perform primary examination, initial marking or a primary fallback.
 SECONDARY_ORDER: tuple[str, ...] = tuple(
     model.model_id
     for model in sorted(
@@ -301,12 +299,21 @@ SECONDARY_ORDER: tuple[str, ...] = tuple(
     )
 )
 
-#: The complete marking route, primary tier first.  This is the single order the
-#: provider call path walks when a marking request has to fall back.
+#: Every model in the marking architecture, grouped, primary first.  This is a
+#: *menu* of both groups, not one walkable route: a fallback may never cross
+#: from one group into the other.
 MARKING_ROUTE_ORDER: tuple[str, ...] = (*PRIMARY_ORDER, *SECONDARY_ORDER)
 
-#: Groups, in the order the route crosses them.
+#: The two permanently separate groups.
 MARKING_GROUPS: tuple[str, ...] = ("PRIMARY", "SECONDARY")
+
+#: The ordered models of each group.  This is the only structure a fallback may
+#: walk: primary exhaustion ends primary examination, and secondary exhaustion
+#: ends secondary examination.
+GROUP_ORDER: dict[str, tuple[str, ...]] = {
+    "PRIMARY": PRIMARY_ORDER,
+    "SECONDARY": SECONDARY_ORDER,
+}
 
 
 def marking_group_of(model_id: str | None) -> str | None:
@@ -324,21 +331,24 @@ def marking_priority_of(model_id: str | None) -> int | None:
 
 
 def route_after(model_id: str | None) -> tuple[str, ...]:
-    """Every model after ``model_id`` on the marking route, in order.
+    """Every model after ``model_id`` **inside its own group**, in order.
 
-    An id outside the route returns the whole route: a caller that asked for a
-    model the registry does not route still gets the configured order behind it.
+    This is the enforcement point for Rule C: primary fallback stays among the
+    primaries, secondary fallback stays among the secondaries, and neither walk
+    can reach the other group.  An id outside the registry returns the primary
+    group, never the combined list: an unknown model must not widen a walk.
 
-    The route is *not* truncated at the primary tier.  That truncation was the
-    defect this function replaces: it made every marking chain one entry long, so
-    a recoverable 503 on the assigned model ended the job.
+    The route is *not* truncated to a single entry.  A recoverable 503 on the
+    assigned model still moves to the next model of the same group.
     """
 
     candidate = normalise(model_id)
-    if candidate not in MARKING_ROUTE_ORDER:
-        return MARKING_ROUTE_ORDER
-    position = MARKING_ROUTE_ORDER.index(candidate)
-    return MARKING_ROUTE_ORDER[position + 1 :]
+    group = marking_group_of(candidate)
+    if group is None:
+        return PRIMARY_ORDER
+    order = GROUP_ORDER[group]
+    position = order.index(candidate)
+    return order[position + 1 :]
 
 
 def normalise(model_id: str | None) -> str:
@@ -377,9 +387,8 @@ def can_mark(model_id: str | None) -> bool:
 def can_be_assigned(model_id: str | None) -> bool:
     """Whether a paper may be *assigned* to this model.
 
-    Assignment is the primary tier only.  A secondary model marks as a recorded
-    fallback attempt, which is a different fact from being the model a job was
-    created for: the assignment explains the paper, the attempt explains the call.
+    Assignment is the primary group only, and the two groups are separate: a
+    secondary model neither marks a paper nor stands behind a primary failure.
     """
 
     return marking_group_of(model_id) == "PRIMARY"
@@ -435,9 +444,9 @@ def assignment_problem(model_id: str | None) -> str | None:
         return problem
     if not can_be_assigned(model_id):
         return (
-            f"{normalise(model_id)} is a secondary marking model; a paper is "
-            "assigned to one of the primary models and reaches a secondary only "
-            "as a fallback attempt. Assignable models: "
+            f"{normalise(model_id)} is a secondary examiner model; primary "
+            "examination is performed only by the primary group, and a secondary "
+            "model is never an assignment or a primary fallback. Primary models: "
             f"{', '.join(PRIMARY_ORDER)}."
         )
     return None
@@ -483,6 +492,7 @@ def registry_report() -> dict[str, object]:
 
 __all__ = [
     "CHECKER_MODELS",
+    "GROUP_ORDER",
     "MARKING_GROUPS",
     "MARKING_ROUTE_ORDER",
     "PRIMARY_MODELS",

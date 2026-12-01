@@ -82,24 +82,22 @@ def test_group_priorities_are_recorded_inside_each_tier():
         assert get_model(model_id).marking_group == "PRIMARY"
 
 
-def test_route_after_never_truncates_the_primary_tier():
-    """The regression this function exists for.
+def test_route_after_stays_inside_the_models_own_group():
+    """Rule C: a fallback may never cross the primary/secondary boundary.
 
-    The old marking chain was truncated to one entry, so a recoverable failure on
-    the assigned model ended the job.  Route 3.6 Flash must now continue into both
-    Lite models rather than returning nothing.
+    The walk is still not truncated to one entry -- a recoverable failure moves
+    to the next model of the same group -- but the end of the primary group is
+    the end of primary examination, and the secondary group has its own walk.
     """
 
-    assert route_after("gemini-3.8-flash") == (
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-    )
-    assert route_after("gemini-3.6-flash") == SECONDARIES
-    assert route_after("gemini-4-hydrogen") == (*PRIMARIES[1:], *SECONDARIES)
-    # The end of the route has nothing behind it, and an unknown id gets the route.
-    assert route_after("gemini-3.1-flash-lite") == ()
-    assert route_after("gemini-9-imaginary") == MARKING_ROUTE_ORDER
+    assert route_after("gemini-3.8-flash") == ("gemini-3.6-flash",)
+    assert route_after("gemini-3.6-flash") == ()
+    assert route_after("gemini-4-hydrogen") == PRIMARIES[1:]
+    # The secondary group is a separate walk, never a continuation.
+    assert route_after(SECONDARIES[0]) == SECONDARIES[1:]
+    assert route_after(SECONDARIES[-1]) == ()
+    # An unknown id must not widen a walk across groups.
+    assert route_after("gemini-9-imaginary") == PRIMARIES
 
 
 def test_all_five_may_mark_and_only_the_three_may_be_assigned():

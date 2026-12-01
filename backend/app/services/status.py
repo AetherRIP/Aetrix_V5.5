@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from .. import ENGINE_NAME, __version__
 from ..core.config import Settings
+from ..core.release import release_field
 from ..db.models import (
     CorrectionJob,
     ProviderCredential,
@@ -201,7 +202,46 @@ def _features(
             ),
         )
 
-    return [marking, verification, *([quota] if quota else []), *STATIC_FEATURES]
+    return [
+        marking,
+        verification,
+        _ocr_feature(),
+        *([quota] if quota else []),
+        *STATIC_FEATURES,
+    ]
+
+
+def _ocr_feature() -> FeatureStatus:
+    """Whether this process can read a scanned page, observed rather than assumed.
+
+    The engine is an optional local dependency.  A deployment without it keeps
+    working: native-text PDFs are unaffected and a scanned page stays
+    unverifiable, which the reason below states instead of implying OCR exists.
+    """
+
+    from ..correction import ocr
+
+    status = ocr.engine_status()
+    if status.available:
+        return FeatureStatus(
+            name="Local OCR",
+            state="available",
+            reason=(
+                f"{status.engine} {status.version} is installed, so a page with no "
+                "text layer is read locally. OCR confidence is kept separate from "
+                "marking confidence, and text below the confidence floor stays "
+                "uncertain and reviewable rather than being compared."
+            ),
+        )
+    return FeatureStatus(
+        name="Local OCR",
+        state="unavailable",
+        reason=(
+            "No local OCR engine is installed in this process: a page with no text "
+            "layer stays unverifiable instead of being transcribed. "
+            f"{status.requirement or ocr.INSTALL_REQUIREMENT}"
+        ),
+    )
 
 
 def _grace_seconds(settings: Settings) -> int:
@@ -857,6 +897,10 @@ def read_system_status(session: Session, settings: Settings) -> SystemStatusRead
         service=ENGINE_NAME,
         version=__version__,
         environment=settings.env.value,
+        commit=release_field("commit"),
+        release=release_field("release"),
+        built_at=release_field("built_at"),
+        migration_head=release_field("migration_head"),
         api=SubsystemStatus(
             state="ok",
             summary="The API answered this request",

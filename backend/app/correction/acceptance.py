@@ -57,6 +57,14 @@ HUMAN_REVIEW = "HUMAN_REVIEW"
 TECHNICAL_FAILURE = "TECHNICAL_FAILURE"
 CLASSIFICATIONS = (ACCEPTED, HUMAN_REVIEW, TECHNICAL_FAILURE)
 
+#: A stored row with no decision at all: the question was never marked, so there
+#: is nothing to accept, review or repair.  It is deliberately **not** one of the
+#: three acceptance outcomes — reporting it as review would claim a decision
+#: exists and report it as a zero would invent one — but a reader of a paper needs
+#: it to account for every question.
+NOT_PROCESSED = "NOT_PROCESSED"
+ROW_CLASSIFICATIONS = (*CLASSIFICATIONS, NOT_PROCESSED)
+
 #: Concerns that describe the student's work, or the mark awarded for it.  They
 #: are a reason for a person and can never be cleared by a confidence score.
 HARD_STOP_CODES = frozenset(
@@ -67,6 +75,7 @@ HARD_STOP_CODES = frozenset(
         "AMBIGUOUS_CRITERION_CODE",
         "AWARD_EXCEEDS_COMPONENT_CAPACITY",
         "COMPONENT_TOTAL_MISMATCH",
+        "DOUBLE_CHECK_DISAGREEMENT",
         "DUPLICATE_QUESTION",
         "EVIDENCE_NOT_FOUND",
         "EVIDENCE_UNSUPPORTED",
@@ -79,6 +88,13 @@ HARD_STOP_CODES = frozenset(
         "QUESTION_ABSENT",
         "QUESTION_MISMATCH",
         "QUESTION_ID_MISMATCH",
+        # The examination stage's own definite findings.  A policy breach or a
+        # mathematical contradiction is a statement about the award, so it must
+        # be classed as a hard stop rather than relying on its message to hold
+        # the decision in review.
+        "MARKING_POLICY_VIOLATION",
+        "SCHEME_MATHEMATICAL_DISCREPANCY",
+        "SCHEME_RECONCILIATION_BLOCKED",
         "SCHEME_ANSWER_DIFFERENT",
         "SCHEME_ANSWER_WITHHELD",
         "TRANSCRIPTION_CONFLICT",
@@ -114,17 +130,30 @@ def qualifies(confidence: float | None, *, floor: float = AUTO_ACCEPT_THRESHOLD)
     """
 
     threshold = max(float(floor), AUTO_ACCEPT_THRESHOLD)
-    if confidence is None:
-        return False
-    try:
-        value = float(confidence)
-    except (TypeError, ValueError):
+    value = numeric(confidence)
+    if value is None:
         return False
     # NaN is not greater than anything, and an out-of-range score is not a
     # probability; both are treated as an absent score rather than a high one.
     if value != value or value < 0.0 or value > 1.0:
         return False
     return value > threshold
+
+
+def numeric(confidence: Any) -> float | None:
+    """The stored score as a number, or ``None`` when it is not one.
+
+    A historical or hand-edited row may carry text in this column.  Reading it
+    must not raise: an unreadable score is an absent score and a review item, and
+    every reader of the decision describes the same absent score.
+    """
+
+    if confidence is None:
+        return None
+    try:
+        return float(confidence)
+    except (TypeError, ValueError):
+        return None
 
 
 def _concern_code(concern: Mapping[str, Any]) -> str:
@@ -223,7 +252,7 @@ def evaluate(
 
     return Decision(
         classification=classification,
-        confidence=None if confidence is None else float(confidence),
+        confidence=numeric(confidence),
         threshold=threshold,
         hard_stops=tuple(dict.fromkeys(hard_stops)),
         technical=tuple(dict.fromkeys(technical)),
@@ -238,9 +267,8 @@ def _confidence_reason(confidence: float | None, threshold: float) -> str:
             "No confidence was recorded for this decision, so it cannot be "
             "accepted automatically."
         )
-    try:
-        value = float(confidence)
-    except (TypeError, ValueError):
+    value = numeric(confidence)
+    if value is None:
         return "The recorded confidence is not a number, so a person must decide."
     if value != value or value < 0.0 or value > 1.0:
         return (
@@ -296,6 +324,8 @@ __all__ = [
     "CLASSIFICATIONS",
     "HARD_STOP_CODES",
     "HUMAN_REVIEW",
+    "NOT_PROCESSED",
+    "ROW_CLASSIFICATIONS",
     "TECHNICAL_CODES",
     "TECHNICAL_FAILURE",
     "Decision",

@@ -44,6 +44,10 @@ class AssignmentCreate(BaseModel):
     course_id: str | None = Field(default=None, min_length=1, max_length=200)
     completion_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
     review_mode: str = Field(default="BALANCED", pattern="^(ECONOMY|BALANCED|ACCURACY)$")
+    #: A teacher may create the assignment as a draft: it holds its paper and mark
+    #: scheme but refuses every correction job until it is published.  The paper
+    #: still has to be ready, so a draft is never an assignment that cannot mark.
+    status: Literal["DRAFT", "PUBLISHED"] = "PUBLISHED"
 
 
 class AssignmentRead(BaseModel):
@@ -60,6 +64,14 @@ class AssignmentRead(BaseModel):
     course_id: str | None = None
     class_name: str | None = None
     created_at: datetime
+    #: Lifecycle (migration 0052).  Defaults keep older clients readable.
+    status: str = "PUBLISHED"
+    instructions: str | None = None
+    due_date: datetime | None = None
+    published_at: datetime | None = None
+    closed_at: datetime | None = None
+    archived_at: datetime | None = None
+    results_released_at: datetime | None = None
 
 
 class SubmissionCreate(BaseModel):
@@ -316,3 +328,8 @@ class ReadinessRead(BaseModel):
     status: str
     database: str
     detail: str | None = None
+    #: The revision ``alembic_version`` actually holds, read from the database.
+    migration_head: str | None = None
+    #: Whether that revision is the one the running release expects.  Null when
+    #: the release shipped no metadata, so nothing is claimed either way.
+    migrations_current: bool | None = None

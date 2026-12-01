@@ -13,6 +13,15 @@ import {
 import { env } from './env'
 import type {
   Assignment,
+  AssignmentActivityPage,
+  AssignmentAutomationState,
+  RemarkPolicy,
+  AssignmentListPage,
+  AssignmentOverview,
+  AssignmentReconcileReport,
+  AssignmentResults,
+  AssignmentReviewPage,
+  AssignmentSubmissionPage,
   AuditEventPage,
   AuditQuery,
   Blueprint,
@@ -435,12 +444,159 @@ export const assignmentService = {
       course_id: string
       review_mode?: string
       completion_threshold?: number
+      /** A draft holds its paper but refuses correction until it is published. */
+      status?: 'DRAFT' | 'PUBLISHED'
     },
     options?: Opts,
   ): Promise<ApiResult<Assignment>> => apiPost<Assignment>('/api/v1/assignments', body, options),
 
   submissions: (assignmentId: string, options?: Opts): Promise<ApiResult<Submission[]>> =>
     apiGet<Submission[]>(`/api/v1/assignments/${assignmentId}/submissions`, options),
+}
+
+/**
+ * The assignment control centre.
+ *
+ * One screen manages one assignment; every call names that assignment and the
+ * engine scopes it to the class the caller may see.  The write calls are the
+ * ones a teacher makes (configuration, lifecycle, automation, release); the
+ * reads are shared with a reviewer.
+ */
+export const assignmentControlService = {
+  list: (
+    workspaceId: string,
+    query: { course_id?: string; status?: string; limit?: number; offset?: number },
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentListPage>> => {
+    const params = new URLSearchParams()
+    if (query.course_id) params.set('course_id', query.course_id)
+    if (query.status) params.set('status', query.status)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    const suffix = params.size ? `?${params.toString()}` : ''
+    return apiGet<AssignmentListPage>(
+      `/api/v1/workspaces/${workspaceId}/assignments/overview${suffix}`,
+      options,
+    )
+  },
+
+  overview: (assignmentId: string, options?: Opts): Promise<ApiResult<AssignmentOverview>> =>
+    apiGet<AssignmentOverview>(`/api/v1/assignments/${assignmentId}/overview`, options),
+
+  updateConfiguration: (
+    assignmentId: string,
+    body: {
+      name?: string
+      instructions?: string | null
+      due_date?: string | null
+      review_mode?: string
+      completion_threshold?: number
+    },
+    options?: Opts,
+  ): Promise<ApiResult<Assignment>> =>
+    apiPatch<Assignment>(`/api/v1/assignments/${assignmentId}/configuration`, body, options),
+
+  lifecycle: (
+    assignmentId: string,
+    body: { action: 'PUBLISH' | 'CLOSE' | 'REOPEN' | 'ARCHIVE' | 'UNARCHIVE'; reason?: string },
+    options?: Opts,
+  ): Promise<ApiResult<Assignment>> =>
+    apiPost<Assignment>(`/api/v1/assignments/${assignmentId}/lifecycle`, body, options),
+
+  automation: (
+    assignmentId: string,
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentAutomationState>> =>
+    apiGet<AssignmentAutomationState>(`/api/v1/assignments/${assignmentId}/automation`, options),
+
+  updateAutomation: (
+    assignmentId: string,
+    body: { event_driven?: boolean; schedule_minutes?: number; remark_policy?: RemarkPolicy },
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentAutomationState>> =>
+    apiPut<AssignmentAutomationState>(
+      `/api/v1/assignments/${assignmentId}/automation`,
+      body,
+      options,
+    ),
+
+  /**
+   * Make an approved scheme version the one this assignment marks against.
+   * Jobs already created keep the version they started with.
+   */
+  attachScheme: (
+    assignmentId: string,
+    schemeVersionId: string,
+    options?: Opts,
+  ): Promise<ApiResult<Assignment>> =>
+    apiPost<Assignment>(
+      `/api/v1/assignments/${assignmentId}/scheme`,
+      { scheme_version_id: schemeVersionId },
+      options,
+    ),
+
+  runCheck: (assignmentId: string, options?: Opts): Promise<ApiResult<AssignmentReconcileReport>> =>
+    apiPost<AssignmentReconcileReport>(
+      `/api/v1/assignments/${assignmentId}/automation/check`,
+      {},
+      options,
+    ),
+
+  submissions: (
+    assignmentId: string,
+    query: { state?: string; limit?: number; offset?: number },
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentSubmissionPage>> => {
+    const params = new URLSearchParams()
+    if (query.state) params.set('state', query.state)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    const suffix = params.size ? `?${params.toString()}` : ''
+    return apiGet<AssignmentSubmissionPage>(
+      `/api/v1/assignments/${assignmentId}/submissions/rows${suffix}`,
+      options,
+    )
+  },
+
+  results: (
+    assignmentId: string,
+    query: { limit?: number; offset?: number },
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentResults>> => {
+    const params = new URLSearchParams()
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    const suffix = params.size ? `?${params.toString()}` : ''
+    return apiGet<AssignmentResults>(
+      `/api/v1/assignments/${assignmentId}/results${suffix}`,
+      options,
+    )
+  },
+
+  releaseResults: (
+    assignmentId: string,
+    body: { released: boolean; reason?: string },
+    options?: Opts,
+  ): Promise<ApiResult<Assignment>> =>
+    apiPost<Assignment>(`/api/v1/assignments/${assignmentId}/results/release`, body, options),
+
+  review: (assignmentId: string, options?: Opts): Promise<ApiResult<AssignmentReviewPage>> =>
+    apiGet<AssignmentReviewPage>(`/api/v1/assignments/${assignmentId}/review`, options),
+
+  activity: (
+    assignmentId: string,
+    query: { limit?: number; offset?: number },
+    options?: Opts,
+  ): Promise<ApiResult<AssignmentActivityPage>> => {
+    const params = new URLSearchParams()
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.offset !== undefined) params.set('offset', String(query.offset))
+    const suffix = params.size ? `?${params.toString()}` : ''
+    return apiGet<AssignmentActivityPage>(
+      `/api/v1/assignments/${assignmentId}/activity${suffix}`,
+      options,
+    )
+  },
 }
 
 export const submissionService = {
@@ -647,6 +803,11 @@ export type SystemStatus = {
   service: string
   version: string
   environment: string
+  /** Release provenance from the artifact's own metadata; null when absent. */
+  commit?: string | null
+  release?: string | null
+  built_at?: string | null
+  migration_head?: string | null
   api: SubsystemStatus
   engine: SubsystemStatus
   readiness: SubsystemStatus

@@ -505,3 +505,92 @@ def test_a_reviewer_sees_only_the_assignments_of_their_classes(
         f"/api/v1/assignments/{legacy.id}", headers=auth_headers(identity.user_a)
     )
     assert owner.status_code == 200, owner.text
+
+
+def test_health_reports_the_installed_release_and_readiness_the_database_revision(
+    client, monkeypatch
+):
+    """Release identity comes from the artifact; the migration comes from the DB.
+
+    A deployed process must name the commit it is running, and the only honest
+    source for that is the metadata written into the release it was installed
+    from.  Readiness reports the revision the database actually holds, which is
+    a different question.
+    """
+
+    from app.api import health as health_module
+
+    metadata = {
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "release": "test-release-1",
+        "built_at": "2026-11-30T10:00:00+00:00",
+        "migration_head": "0054_job_input_hash",
+    }
+    monkeypatch.setattr(health_module, "release_field", metadata.get)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert body["commit"] == metadata["commit"]
+    assert body["release"] == "test-release-1"
+    assert body["built_at"] == metadata["built_at"]
+    assert body["migration_head"] == "0054_job_input_hash"
+
+    ready = client.get("/ready")
+    assert ready.status_code == 200
+    readiness = ready.json()
+    applied = readiness["migration_head"]
+    assert applied, "readiness must report the revision alembic_version holds"
+    assert readiness["migrations_current"] is (applied == "0054_job_input_hash")
+
+    # A release without metadata says so instead of naming a commit it cannot
+    # verify, and readiness then claims nothing about being current.
+    monkeypatch.setattr(health_module, "release_field", lambda name: None)
+    anonymous = client.get("/health").json()
+    assert anonymous["commit"] is None
+    assert anonymous["release"] is None
+    assert client.get("/ready").json()["migrations_current"] is None
+
+
+def test_status_version_and_health_agree_on_release_identity(client, monkeypatch):
+    """One release, named the same way on every endpoint that names it.
+
+    ``/status`` is what the health screen reads.  It must carry the artifact's
+    own provenance — and, like the others, say nothing it cannot verify — so the
+    screen cannot show a commit the running process is not.
+    """
+
+    from app.api import health as health_module
+    from app.services import status as status_module
+
+    metadata = {
+        "commit": "89abcdef0123456789abcdef0123456789abcdef",
+        "release": "test-release-2",
+        "built_at": "2026-11-30T12:00:00+00:00",
+        "migration_head": "0054_job_input_hash",
+    }
+    # Both readers import the helper into their own namespace.
+    monkeypatch.setattr(status_module, "release_field", metadata.get)
+    monkeypatch.setattr(health_module, "release_field", metadata.get)
+
+    status = client.get("/status")
+    assert status.status_code == 200, status.text
+    body = status.json()
+    for key in ("commit", "release", "built_at", "migration_head"):
+        assert body[key] == metadata[key]
+
+    version = client.get("/version").json()
+    health = client.get("/health").json()
+    assert version["commit"] == body["commit"] == health["commit"]
+    assert version["release"] == body["release"] == health["release"]
+    assert version["built_at"] == body["built_at"] == health["built_at"]
+
+    # No metadata: every endpoint reports the absence instead of inventing one.
+    monkeypatch.setattr(status_module, "release_field", lambda name: None)
+    monkeypatch.setattr(health_module, "release_field", lambda name: None)
+    anonymous = client.get("/status").json()
+    assert anonymous["commit"] is None
+    assert anonymous["release"] is None
+    assert anonymous["built_at"] is None
+    assert anonymous["migration_head"] is None
+    assert anonymous["service"] and anonymous["version"]

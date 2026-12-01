@@ -494,6 +494,11 @@ def test_identical_work_from_two_students_is_flagged_not_merged(
         for reason in (version.decision_reasons or [])
     }
     assert "POSSIBLE_SHARED_FILE" in codes
+    # Identical bytes are still two students' work: two submission rows, two
+    # documents and two correction runs.  Sharing one row would give the second
+    # student the first one's document and marks.
+    assert len({version.aetrix_submission_id for version in versions}) == 2
+    assert len({version.document_id for version in versions}) == 2
     assert _jobs(monitoring.session) == 2
 
 
@@ -735,3 +740,176 @@ def test_the_monitoring_routes_are_workspace_scoped(
         headers=auth_headers(identity.user_b),
     )
     assert denied.status_code == 404
+
+
+def test_a_second_sync_reuses_each_students_own_submission(monitoring, identity, db_session):
+    """Identity is (tenant, assignment, student, content) — never content alone.
+
+    Repeating the sync must not create a second row for either student, and a
+    changed file must add a version for that student only.
+    """
+
+    second = Student(
+        tenant_id=identity.tenant_a.id, student_ref="STU-2", display_name="Student Two"
+    )
+    db_session.add(second)
+    db_session.flush()
+    db_session.add(
+        ClassroomRosterEntry(
+            tenant_id=identity.tenant_a.id,
+            course_id=COURSE_ID,
+            google_user_id="google-2",
+            student_id=second.id,
+            status="ACTIVE",
+            match_source="CREATED",
+            last_seen_at=utcnow(),
+        )
+    )
+    db_session.commit()
+    monitoring.google.records = [
+        _record(submission_id="sub-1", user_id="google-1"),
+        _record(submission_id="sub-2", user_id="google-2"),
+    ]
+    service = monitoring.build()
+    owner = _principal(identity.user_a)
+    service.update(owner, monitoring.link.id, MonitorToggleRequest(enabled=True))
+
+    service.manual_sync(owner, monitoring.link.id)
+    first = _versions(monitoring.session, monitoring.link.id)
+    assert len(first) == 2
+    owners = {
+        (version.aetrix_submission_id, version.document_id): version.submission_link_id
+        for version in first
+    }
+    assert len({key[0] for key in owners}) == 2
+    assert len({key[1] for key in owners}) == 2
+    submissions_before = {version.aetrix_submission_id for version in first}
+    jobs_before = _jobs(monitoring.session)
+
+    # The same poll again: unchanged fingerprints reuse each student's own rows.
+    service.manual_sync(owner, monitoring.link.id)
+    repeated = _versions(monitoring.session, monitoring.link.id)
+    assert len(repeated) == 2
+    assert {version.aetrix_submission_id for version in repeated} == submissions_before
+    assert _jobs(monitoring.session) == jobs_before
+
+    # One student submits a changed file: a new version and a new submission row
+    # for that student, while the other student's row is untouched.
+    other_submission = next(
+        version.aetrix_submission_id
+        for version in repeated
+        if version.submission_link_id != repeated[0].submission_link_id
+    )
+    monitoring.google.records = [
+        _record(
+            submission_id="sub-1",
+            user_id="google-1",
+            update_time="2026-11-26T11:00:00Z",
+            attachments=[
+                Attachment(
+                    kind="DRIVE_FILE",
+                    title="revised.pdf",
+                    drive_file_id="file-2",
+                    mime_type="application/pdf",
+                )
+            ],
+        ),
+        _record(submission_id="sub-2", user_id="google-2"),
+    ]
+    service.manual_sync(owner, monitoring.link.id)
+
+    versions = _versions(monitoring.session, monitoring.link.id)
+    assert len(versions) == 3
+    unchanged = [
+        version
+        for version in versions
+        if version.aetrix_submission_id == other_submission
+    ]
+    assert len(unchanged) == 1
+    assert unchanged[0].state == "READY"
+    revised = [
+        version
+        for version in versions
+        if version.aetrix_submission_id != other_submission
+    ]
+    assert {version.state for version in revised} == {"READY", "SUPERSEDED"}
+    assert len({version.aetrix_submission_id for version in revised}) == 2
+
+def _student(db_session, tenant_id, ref: str) -> Student:
+    student = Student(tenant_id=tenant_id, student_ref=ref, display_name=ref)
+    db_session.add(student)
+    db_session.flush()
+    return student
+
+
+def _submission_link(
+    monitoring, db_session, *, student: Student, submission_id: str, user_id: str | None
+) -> ClassroomSubmissionLink:
+    source = monitoring.link
+    link = ClassroomSubmissionLink(
+        tenant_id=source.tenant_id,
+        coursework_link_id=source.id,
+        assignment_id=source.assignment_id,
+        course_id=source.course_id,
+        coursework_id=source.coursework_id,
+        google_submission_id=submission_id,
+        google_user_id=user_id,
+        student_id=student.id,
+        state="DISCOVERED",
+        late=False,
+        attachments=[],
+    )
+    db_session.add(link)
+    return link
+
+
+def test_a_submission_link_cannot_hold_a_missing_student_identity(
+    monitoring, identity, db_session
+):
+    """A link with no Google user cannot exist, so it cannot merge anyone.
+
+    ``student_ref`` is copied from ``link.google_user_id``; if that value could
+    be absent, two unrelated candidates would share one submission row and one
+    would eventually be given the other's marks.  The database refuses the row
+    instead of the pipeline hoping it never happens.
+    """
+
+    from sqlalchemy.exc import IntegrityError
+
+    student = _student(db_session, identity.tenant_a.id, "STU-NO-IDENTITY")
+    _submission_link(
+        monitoring,
+        db_session,
+        student=student,
+        submission_id="sub-without-user",
+        user_id=None,
+    )
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_two_links_cannot_share_one_student_identity(monitoring, identity, db_session):
+    """One Google user is one student on one coursework, not two rows."""
+
+    from sqlalchemy.exc import IntegrityError
+
+    student = _student(db_session, identity.tenant_a.id, "STU-ONE-IDENTITY")
+    _submission_link(
+        monitoring,
+        db_session,
+        student=student,
+        submission_id="sub-first-user",
+        user_id="google-shared",
+    )
+    db_session.flush()
+    _submission_link(
+        monitoring,
+        db_session,
+        student=student,
+        submission_id="sub-second-user",
+        user_id="google-shared",
+    )
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()

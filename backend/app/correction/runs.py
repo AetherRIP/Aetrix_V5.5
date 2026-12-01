@@ -28,6 +28,12 @@ STAGE_TRANSCRIPTION = "TRANSCRIPTION"
 #: The page-anchored criterion stage, recorded separately from the blind reading:
 #: one reads text without the rubric, the other reads the page against it.
 STAGE_ADJUDICATION = "ADJUDICATION"
+#: The deterministic examination stages.  ``RECONCILIATION`` compares the paper
+#: with its scheme before marking relies on it; ``EXAMINATION`` solves each
+#: question from its own statement, audits the scheme's answer and applies the
+#: accuracy rules the scheme states.  Neither calls a provider.
+STAGE_RECONCILIATION = "RECONCILIATION"
+STAGE_EXAMINATION = "EXAMINATION"
 STAGE_GUARD = "GUARD"
 
 OUTCOME_OK = "OK"

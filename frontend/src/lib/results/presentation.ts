@@ -30,11 +30,33 @@ export function isDecidedState(state: QuestionState): boolean {
   return state === 'MARKED' || state === 'CONFIRMED_ZERO'
 }
 
+/** The server's acceptance outcome, or the one the stored state implies. */
+export function acceptanceOf(
+  result: QuestionResult,
+): 'ACCEPTED' | 'HUMAN_REVIEW' | 'TECHNICAL_FAILURE' | 'NOT_PROCESSED' {
+  // The server type stays open to a classification this build does not know
+  // yet; narrowing through `string` keeps the literals checkable.
+  const classification: string | undefined = result.acceptance?.classification
+  if (
+    classification === 'ACCEPTED' ||
+    classification === 'HUMAN_REVIEW' ||
+    classification === 'TECHNICAL_FAILURE' ||
+    classification === 'NOT_PROCESSED'
+  ) {
+    return classification
+  }
+  const state = questionState(result)
+  if (isDecidedState(state)) return 'ACCEPTED'
+  return state === 'UNMARKED' ? 'NOT_PROCESSED' : 'HUMAN_REVIEW'
+}
+
 /** The mark to print: an undecided question has none, and zero is not a stand-in. */
 export function markLabel(result: QuestionResult): string {
-  const state = questionState(result)
-  if (isDecidedState(state)) return `${result.awarded_marks} / ${result.max_marks}`
-  return state === 'UNMARKED' ? 'Not marked' : 'Unconfirmed'
+  const acceptance = acceptanceOf(result)
+  if (acceptance === 'ACCEPTED') return `${result.awarded_marks} / ${result.max_marks}`
+  if (acceptance === 'TECHNICAL_FAILURE') return 'Not assessed'
+  if (acceptance === 'NOT_PROCESSED') return 'Not marked'
+  return 'Unconfirmed'
 }
 
 export function stateLabel(state: QuestionState): string {

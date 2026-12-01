@@ -103,6 +103,16 @@ def test_results_are_readable_and_totalled_from_the_job(
         "review_required": 0,
         "approved": False,
         "state": "COMPLETED",
+        # Every seeded row is a stored decision, so all three are accepted and
+        # no marks are withheld from the fraction above.
+        "accepted": 3,
+        "human_review": 0,
+        "technical_failure": 0,
+        "not_processed": 0,
+        "withheld_marks": 0,
+        "technical_marks": 0,
+        "paper_hold": None,
+        "paper_hold_reason": None,
     }
     assert [row["question_id"] for row in body["questions"]] == ["1a", "1b", "2"]
     assert body["questions"][0]["id"] == str(first.id)

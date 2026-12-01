@@ -31,7 +31,6 @@ from ..core.config import Settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.marking_policy import (
-    MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
     SECONDARY_MARKING_MODELS,
@@ -352,9 +351,9 @@ def selected_model(session: Session, settings: Settings, role: str) -> str:
 
     model, source = effective_selection(session, settings, role)
     if role == "primary":
-        # A saved primary selection is an assignment.  A secondary model is
-        # refused here even though it may answer a fallback: the assignment is
-        # what the job records, and it must name a model the architecture chose.
+        # A saved primary selection is an assignment, and assignment is the
+        # primary group only: a secondary model never performs primary
+        # examination, so it is refused here rather than used.
         problem = assignment_problem(model)
         if problem is not None:
             raise AppError(
@@ -382,17 +381,17 @@ def marking_policy_report(settings: Settings) -> dict[str, Any]:
         "primary_models": list(PRIMARY_MARKING_MODELS),
         "secondary_models": list(SECONDARY_MARKING_MODELS),
         "primary_chain": [entry.model for entry in primary if entry.enabled],
-        "route": list(MARKING_MODELS),
+        "route": list(PRIMARY_MARKING_MODELS),
         "enforced": True,
         "note": (
             "A paper is assigned to one of the primary models "
-            f"({', '.join(PRIMARY_MARKING_MODELS)}) and the correction worker "
-            "walks the route in order when a model cannot produce a usable "
-            "response: "
-            f"{', '.join(MARKING_MODELS)}. The secondary tier "
-            f"({', '.join(SECONDARY_MARKING_MODELS)}) is a last resort, never an "
-            "assignment. A reply that the engine's evidence or mathematical "
-            "checks reject is not re-asked of another model."
+            f"({', '.join(PRIMARY_MARKING_MODELS)}). When one cannot produce a "
+            "usable response the worker falls back only within that group; if it "
+            "is exhausted the operation fails and is recorded as unavailable. The "
+            f"secondary examiners ({', '.join(SECONDARY_MARKING_MODELS)}) are a "
+            "separate group that reviews and checks, never marks and never "
+            "receives a primary fallback. A reply that the engine's evidence or "
+            "mathematical checks reject is not re-asked of another model."
         ),
     }
 

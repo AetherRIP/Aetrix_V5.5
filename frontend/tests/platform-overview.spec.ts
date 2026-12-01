@@ -1,5 +1,6 @@
 import { expect, test } from './support/fixtures'
 import type { Page } from '@playwright/test'
+import { waitForHydration } from './support/hydration'
 
 /**
  * Platform overview.
@@ -113,6 +114,7 @@ async function open(
   })
   const response = await page.goto('/platform', { waitUntil: 'load' })
   expect(response?.status()).toBe(200)
+  await waitForHydration(page)
   await expect(page.getByRole('heading', { name: 'Platform overview' })).toBeVisible({
     timeout: 30_000,
   })

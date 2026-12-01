@@ -227,11 +227,23 @@ def read_all_notifications(
     return UnreadCountRead(unread=_service(session).unread_notifications(principal), read=read)
 
 
+#: How often the stream re-reads stored history without a wake-up.  Each read
+#: is a database round trip, and the bus already delivers a committed message
+#: immediately, so this is only the safety net for a missed wake-up or a row
+#: written by another process.  One second of that per open tab was pure load.
+HISTORY_INTERVAL_SECONDS = 5.0
+
+#: How often an idle stream writes a comment frame.  This keeps the proxy and
+#: the browser from treating a quiet connection as dead; it never touches the
+#: database and never represents an event.
+HEARTBEAT_SECONDS = 1.0
+
+
 def _event_stream(principal: Principal) -> Iterator[str]:
     """Persisted-event stream.
 
     A message committed in this process wakes every open stream immediately, so
-    delivery does not wait for a poll. The one-second history query is only a
+    delivery does not wait for a poll.  The periodic history query is only a
     safety net for a missed wake-up, a process restart or a row written by
     another process; a reconnect resumes from stored history as well.
     """
@@ -239,25 +251,42 @@ def _event_stream(principal: Principal) -> Iterator[str]:
     last = datetime.now(UTC)
     yield "retry: 3000\n\n"
     signal = messaging_bus.subscribe(principal.tenant_id)
+    last_read = time.monotonic()
+    # Read once immediately: a stream opened during a burst must show what is
+    # already stored rather than wait for the first interval.
+    woken = True
     try:
-        while True:
-            try:
-                with session_scope() as session:
-                    events = MessagingService(session).events_since(principal, last)
-                for event in events:
-                    last = datetime.fromisoformat(event["created_at"]) + timedelta(microseconds=1)
-                    yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
-            except GeneratorExit:
-                return
-            except Exception:
-                # A transient database failure must not turn into an infinite
-                # error loop; the client reconnects and reconciles from history.
-                yield "event: reconnect\ndata: {}\n\n"
-                time.sleep(3)
-                continue
-
-            if not messaging_bus.wait(signal):
+        # `closing` is set by the application's shutdown hook.  Without this
+        # check the generator outlives the stop signal and the process is
+        # killed after its stop timeout, cutting unrelated requests.
+        while not messaging_bus.closing:
+            due = time.monotonic() - last_read >= HISTORY_INTERVAL_SECONDS
+            if woken or due:
+                try:
+                    with session_scope() as session:
+                        events = MessagingService(session).events_since(principal, last)
+                    last_read = time.monotonic()
+                    for event in events:
+                        last = datetime.fromisoformat(event["created_at"]) + timedelta(
+                            microseconds=1
+                        )
+                        yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                except GeneratorExit:
+                    return
+                except Exception:
+                    # A transient database failure must not turn into an infinite
+                    # error loop; the client reconnects and reconciles from history.
+                    yield "event: reconnect\ndata: {}\n\n"
+                    time.sleep(3)
+                    last_read = time.monotonic()
+                    woken = False
+                    continue
+            else:
                 yield ": keep-alive\n\n"
+
+            woken = messaging_bus.wait(signal, HEARTBEAT_SECONDS)
+            if messaging_bus.closing:
+                return
     finally:
         messaging_bus.unsubscribe(principal.tenant_id, signal)
 
@@ -267,9 +296,11 @@ def stream(principal: Principal = Depends(get_principal)) -> StreamingResponse:
     return StreamingResponse(
         _event_stream(principal),
         media_type="text/event-stream",
+        # No `Connection` header: it is hop-by-hop and illegal in HTTP/2, which
+        # is the transport the tunnel serves to the browser.  Buffering is
+        # disabled by `x-accel-buffering` here and by the proxy location.
         headers={
             "cache-control": "no-cache, no-store, must-revalidate",
             "x-accel-buffering": "no",
-            "connection": "keep-alive",
         },
     )

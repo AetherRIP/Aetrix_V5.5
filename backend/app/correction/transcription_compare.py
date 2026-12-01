@@ -546,6 +546,48 @@ def _contains(stream: Sequence[str], target: Sequence[str]) -> bool:
     return False
 
 
+#: Characters that continue a term when they touch a match: a digit or a name
+#: continues a number, and ``^``/``_`` continue it as an exponent or subscript.
+#: ``.`` continues a decimal.  Anything else — a space, an operator, a bracket,
+#: punctuation, or the end of the text — is a boundary.
+_CONTINUATION_CHARS = frozenset("^_.")
+
+
+def _continues_term(char: str) -> bool:
+    return char.isalnum() or char in _CONTINUATION_CHARS
+
+
+def _contains_text(marking: str | None, independent: str | None) -> bool:
+    """Whether the whole recorded reading appears inside the independent one.
+
+    A blind reading is a transcript of the pages it was given, and a reader may
+    run several expressions of working together on one line.  A recorded
+    expression that follows another one on that line is still the same reading,
+    so the boundary is a *character* boundary rather than "the previous token
+    must be an operator": a match may begin or end at whitespace or a delimiter,
+    never inside a number, a name, an exponent or a decimal.
+
+    This is a scope correction, not a relaxation: the matched text is equal
+    after the same normalisation the tokeniser uses, so a different sign, a
+    different number, a different variable or a different denominator still does
+    not match.
+    """
+
+    needle = normalise_math(marking).lower()
+    hay = normalise_math(independent).lower()
+    if not needle or not hay:
+        return False
+    start = hay.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        before = hay[start - 1] if start else " "
+        after = hay[end] if end < len(hay) else " "
+        if not _continues_term(before) and not _continues_term(after):
+            return True
+        start = hay.find(needle, start + 1)
+    return False
+
+
 def _overlap(left: Sequence[str], right: Sequence[str]) -> float:
     """Share of the shorter stream that appears in the longer one."""
 
@@ -751,6 +793,11 @@ def compare_readings(
     for expression in recorded:
         target = tokens(expression)
         if not target or any(_contains(window, target) for window in windows):
+            continue
+        if _contains_text(expression, independent):
+            # Present, but not as a unit of its own: the reader wrote this
+            # expression on the same line as the working around it.  The tokens
+            # match exactly, so this is the same reading at a different scope.
             continue
         best = max(blind_lines, key=lambda line: _overlap(target, tokens(line)))
         candidate = tokens(best)

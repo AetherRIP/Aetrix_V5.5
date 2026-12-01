@@ -51,6 +51,17 @@ export type MessagingStreamHandlers = {
 
 const MAX_BACKOFF_MS = 5_000
 
+/**
+ * Capped exponential backoff with jitter.
+ *
+ * Jitter matters here because every signed-in tab reconnects after the same
+ * event (a deploy restarting the API); without it they all retry in step.
+ */
+function retryDelay(attempt: number) {
+  const base = Math.min(1_000 * 2 ** Math.max(0, attempt - 1), MAX_BACKOFF_MS)
+  return base / 2 + Math.random() * (base / 2)
+}
+
 function wait(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve) => {
     const timer = window.setTimeout(resolve, ms)
@@ -109,6 +120,19 @@ export function openMessagingStream(
             signal,
           },
         )
+        if (response.status === 401 || response.status === 403) {
+          // The session is not usable for this stream.  Retrying would only
+          // hammer the engine: a new token re-subscribes through the caller.
+          console.warn(
+            `[aetrix] messaging stream rejected (${response.status}); waiting for a fresh session`,
+          )
+          return
+        }
+        if (!response.ok) {
+          console.warn(
+            `[aetrix] messaging stream unavailable (${response.status}${response.statusText ? ` ${response.statusText}` : ''}); retrying`,
+          )
+        }
         if (response.ok && response.body) {
           if (dropped) handlers.onReconnect()
           dropped = false
@@ -133,13 +157,17 @@ export function openMessagingStream(
             }
           }
         }
-      } catch {
-        // Aborts and network failures both land here; the loop decides.
+      } catch (error) {
+        // An abort is the caller closing the stream; anything else is worth a
+        // line in the console, because a silent retry loop hid a real outage.
+        if (!signal.aborted) {
+          console.warn('[aetrix] messaging stream interrupted; reconnecting', error)
+        }
       }
       if (signal.aborted) return
       if (ok) dropped = true
       attempt += 1
-      await wait(Math.min(1_000 * 2 ** (attempt - 1), MAX_BACKOFF_MS), signal)
+      await wait(retryDelay(attempt), signal)
     }
   })()
 }

@@ -1,5 +1,6 @@
 import { expect, test } from './support/fixtures'
 import type { Page } from '@playwright/test'
+import { waitForHydration } from './support/hydration'
 
 /**
  * The Google quota tab. The report is intercepted, so this checks that Google's
@@ -43,6 +44,10 @@ const REPORT = {
     stale_after_seconds: 3600,
     declared_projects: 1,
     verified_projects: 1,
+    healthy_projects: 1,
+    degraded_projects: 0,
+    unknown_projects: 0,
+    quota_warnings: 0,
     quotas_total: 1,
     usage_observed: 1,
     stale_projects: 0,
@@ -66,6 +71,28 @@ const REPORT = {
       stale: false,
       quota_count: 1,
       usage_observed: 1,
+      health: {
+        state: 'HEALTHY',
+        state_confidence: 'CONFIRMED',
+        reason: 'Every stored sample for this project succeeded.',
+        quota_status: 'KNOWN',
+        quota_confidence: 'CONFIRMED',
+        quota_reason: 'Cloud Quotas returned a limit for every metered value.',
+        last_sample_at: OBSERVED,
+        sample_stale: false,
+        last_attempt_at: OBSERVED,
+        last_status: 'SUCCEEDED',
+        last_error_code: null,
+        recovered: false,
+        signals: {
+          counts: { successes: 8, failures: 0 },
+          models: [],
+          last_success_at: OBSERVED,
+          last_failure_at: null,
+          average_latency_ms: 240,
+          confidence: 'CONFIRMED',
+        },
+      },
       quotas: [QUOTA],
       runs: [
         {
@@ -83,6 +110,16 @@ const REPORT = {
       ],
     },
   ],
+  monitor: {
+    state: 'OK',
+    last_cycle_at: OBSERVED,
+    age_seconds: 60,
+    interval_seconds: 900,
+    grace_seconds: 300,
+    detail: 'The monitoring cycle read every registered project.',
+    last_cycle: {},
+  },
+  alerts: [],
   apis: [
     {
       service: 'monitoring.googleapis.com',
@@ -187,6 +224,7 @@ async function open(page: Page, report: typeof REPORT, onSync?: () => void) {
 
   const response = await page.goto('/platform/gemini', { waitUntil: 'load' })
   expect(response?.status()).toBe(200)
+  await waitForHydration(page)
   await page.getByRole('tab', { name: 'Google quota' }).click()
 }
 

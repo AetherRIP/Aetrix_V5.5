@@ -23,6 +23,7 @@ from .core.logging import configure_logging, get_logger, request_id_var
 from .db.session import reset_engine
 from .prompts.registry import PromptRegistry
 from .providers.factory import build_provider
+from .services.messaging_bus import messaging_bus
 from .storage import build_storage
 
 log = get_logger("aetrix.api")
@@ -36,6 +37,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         yield
+        # Finish every open event stream before waiting on connections.  A
+        # stream otherwise holds the process past its stop timeout, and the
+        # service manager's SIGKILL makes the deploy look like an outage.
+        messaging_bus.close()
         reset_engine()
 
     app = FastAPI(
@@ -108,6 +113,7 @@ def run() -> None:
         port=8000,
         proxy_headers=True,
         forwarded_allow_ips="127.0.0.1",
+        timeout_graceful_shutdown=5,
     )
 
 

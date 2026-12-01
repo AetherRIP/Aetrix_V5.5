@@ -55,11 +55,12 @@ class CatalogueProjectRead(BaseModel):
 
 
 class MarkingPolicyRead(BaseModel):
-    """The five-model routing policy the engine enforces, shown to operators.
+    """The primary/secondary separation the engine enforces, shown to operators.
 
-    ``assignable_models`` is the primary tier (a paper is assigned to one of
-    them); ``secondary_models`` is the last resort of the same route;
-    ``route``/``primary_chain`` is the order the correction worker walks.
+    ``assignable_models`` is the primary group (a paper is assigned to one of
+    them); ``primary_chain`` is the walk inside that group and never leaves it;
+    ``secondary_models`` is the separate review/checking group, which never
+    marks.  ``route`` is the primary chain, not a combined list.
     """
 
     marking_model: str

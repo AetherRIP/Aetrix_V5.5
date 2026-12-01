@@ -224,10 +224,17 @@ test.describe('engine status', () => {
     await expect(page.locator('body')).not.toContainText('Awaits the engine')
   })
 
-  test('an unimplemented feature is labelled, not blamed on the engine', async ({ context }) => {
+  test('the analytics screen names an unavailable cohort read instead of inventing figures', async ({
+    context,
+  }) => {
+    // Analytics is now question-level cohort intelligence read from the engine.
+    // The unimplemented-feature labelling is pinned on /platform/health above;
+    // here the contract is that a failed cohort read names the capability and
+    // the reason rather than rendering zeros.
     const page = await open(context, '/analytics')
 
-    await expect(page.getByText('Not implemented', { exact: true }).first()).toBeVisible()
+    await expect(page.getByText('Cohort intelligence').first()).toBeVisible()
+    await expect(page.locator('body')).toContainText('/api/v1/workspaces/')
     await expect(page.locator('body')).not.toContainText('Awaits the engine')
   })
 })

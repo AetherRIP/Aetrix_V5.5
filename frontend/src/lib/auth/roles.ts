@@ -267,6 +267,7 @@ export type AppPath =
   | '/history'
   | '/queue'
   | '/assignments'
+  | '/classes'
   | '/reports'
   | '/settings'
   | '/students'
@@ -319,6 +320,7 @@ export type RoleNav = {
 const TEACHER_NAV: RoleNav = {
   primary: [
     { to: '/dashboard', label: 'Dashboard', icon: 'chart' },
+    { to: '/classes', label: 'Classes', icon: 'classroom' },
     { to: '/inbox', label: 'Inbox', icon: 'records' },
     { to: '/students', label: 'Classes & students', icon: 'classroom' },
     { to: '/assignments', label: 'Assignments', icon: 'assignment' },
@@ -347,6 +349,7 @@ const ASSISTANT_NAV: RoleNav = {
   primary: [
     { to: '/assistant', label: 'My overview', icon: 'chart' },
     { to: '/assistant/tasks', label: 'Tasks', icon: 'checkDouble' },
+    { to: '/classes', label: 'My classes', icon: 'classroom' },
     { to: '/queue', label: 'Submission queue', icon: 'pulse' },
     // The manual upload path (register a script, upload a script or scheme)
     // lives on the assignment record; without this entry a reviewer had no way
@@ -374,6 +377,7 @@ const ASSISTANT_NAV: RoleNav = {
 const VIEWER_NAV: RoleNav = {
   primary: [
     { to: '/dashboard', label: 'Dashboard', icon: 'chart' },
+    { to: '/classes', label: 'Classes', icon: 'classroom' },
     { to: '/inbox', label: 'Inbox', icon: 'records' },
     { to: '/students', label: 'Classes & students', icon: 'classroom' },
     { to: '/assignments', label: 'Assignments', icon: 'assignment' },
@@ -438,6 +442,7 @@ const OWNER_NAV: RoleNav = {
     { to: '/platform/classroom', label: 'Google Classroom', icon: 'classroom' },
     { to: '/platform/gemini', label: 'Gemini fleet', icon: 'blueprint' },
     { to: '/platform/integrations', label: 'AI providers', icon: 'blueprint' },
+    { to: '/classes', label: 'Classes', icon: 'classroom' },
     { to: '/dashboard', label: 'Teacher dashboard', icon: 'chart' },
     { to: '/queue', label: 'Marking queue', icon: 'pulse' },
     { to: '/assistant', label: 'Assistant overview', icon: 'pen' },
@@ -470,6 +475,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/messages',
     '/queue',
     '/assignments',
+    '/classes',
     '/reports',
     '/settings',
     '/students',
@@ -483,6 +489,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/submissions',
     '/preview',
     '/manual-correction',
+    '/schemes',
   ],
   platform_operator: ['/platform', '/settings', '/manual-correction', '/messages'],
   supervisor: [
@@ -494,6 +501,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/history',
     '/queue',
     '/assignments',
+    '/classes',
     '/reports',
     '/settings',
     '/students',
@@ -504,6 +512,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/submissions',
     '/preview',
     '/manual-correction',
+    '/schemes',
   ],
   assistant: [
     '/assistant',
@@ -515,9 +524,11 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/inbox',
     '/settings',
     '/assignments',
+    '/classes',
     '/submissions',
     '/preview',
     '/manual-correction',
+    '/schemes',
   ],
   viewer: [
     '/dashboard',
@@ -527,6 +538,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/notifications',
     '/history',
     '/assignments',
+    '/classes',
     '/reports',
     '/settings',
     '/students',
@@ -535,6 +547,7 @@ const ROUTES_BY_ROLE: Record<AccountRole, readonly string[]> = {
     '/submissions',
     '/preview',
     '/manual-correction',
+    '/schemes',
   ],
 }
 

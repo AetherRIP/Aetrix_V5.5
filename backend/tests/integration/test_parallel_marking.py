@@ -57,6 +57,7 @@ def _settings(
     concurrency: int = 3,
     transcription: bool = False,
     double_check: bool = False,
+    gate: bool = False,
 ) -> Settings:
     base = get_settings()
     marking = base.marking.model_copy(
@@ -69,14 +70,22 @@ def _settings(
             # The evidence gate is stated rather than inherited: this suite buys
             # no blind reading, so an inherited gate would send every award to
             # review and replace the subject of each test with that outcome.  The
-            # gate's own tests live in the sibling pipeline suite.
-            "require_evidence_for_award": False,
+            # gate's own tests live in the sibling pipeline suite.  A test about
+            # evidence verification turns it on: with it off, only a zero is ever
+            # selected for a reading, so an award's quotation is never compared.
+            "require_evidence_for_award": gate,
         }
     )
     return base.model_copy(update={"marking": marking})
 
 
-def _item(question_id: str, *, awarded: int | None = None) -> dict:
+def _item(
+    question_id: str, *, awarded: int | None = None, answer: str = "x = 3"
+) -> dict:
+    """One question's reply.  ``answer`` is what the marking pass read, and the
+    quotation it awards against, so a test can keep the questions distinguishable
+    for the attribution layer."""
+
     marks = LEAVES[question_id] if awarded is None else awarded
     components = []
     remaining = marks
@@ -90,13 +99,13 @@ def _item(question_id: str, *, awarded: int | None = None) -> dict:
                 "marks": printed if credit in (0, printed) else credit,
                 "awarded": credit > 0,
                 "reason": "Matches the scheme." if credit else "Not earned.",
-                "evidence": "x = 3" if credit else None,
+                "evidence": answer if credit else None,
                 "page": 1,
             }
         )
     item = {
         "question_id": question_id,
-        "student_answer": "x = 3",
+        "student_answer": answer,
         "awarded_marks": sum(
             component["marks"] for component in components if component["awarded"]
         ),
@@ -251,7 +260,10 @@ def _setup(paper, identity, db_session, storage):
         page_count=1,
         status="PROCESSED",
         ordering_status="ORDERED",
-        mapping_status="UNMAPPED",
+        # Attribution is not what these tests exercise.  Recording the page as
+        # mapped keeps the pipeline from spending a model call on it when a test
+        # turns the evidence gate on.
+        mapping_status="MAPPED",
     )
     db_session.add(document)
     db_session.flush()
@@ -592,6 +604,32 @@ def test_per_question_mode_is_unchanged_by_the_new_mode(
 
 # -- repaired defects: context, provenance, evidence, coverage ----------
 
+#: One distinguishable quotation per question.  Each is a line the scheme's
+#: marking reply can cite, and no two questions share one, so the attribution
+#: layer can tell whose writing a quotation is without guessing.
+QUOTES = {"1a": "2x + 6 = 12", "1b": "2x + 1 = 7", "2": "4x - 3 = 9"}
+
+
+def _quoted_award_item(question_id: str) -> dict:
+    """A normal award whose reply quotes text the reading may not find.
+
+    Only a quotation an award rests on is evidence for that award: a quotation
+    attached to a withheld mark explains the refusal and is deliberately not
+    checked.  A test about evidence verification therefore has to state an
+    award, or it would be testing the absent-check path instead.
+    """
+
+    item = _item(question_id)
+    for component in item["components"]:
+        if component["awarded"]:
+            # The quotation is the method step, not the final answer: a reading
+            # that agrees with the answer can still omit this line, which is what
+            # lets one test show "absent" and the other "found" from the same
+            # reply.
+            component["evidence"] = QUOTES[question_id]
+    return item
+
+
 def _quoted_zero_item(question_id: str) -> dict:
     """A blank answer whose reply still claims to quote text from the page."""
 
@@ -707,24 +745,32 @@ def test_a_recovered_question_keeps_its_mode_and_records_the_mechanism(
     assert outcome.detail["marking_mode"] == "PARALLEL"
 
 
-def test_an_invented_quotation_fails_evidence_verification(
+def test_an_invented_quotation_cannot_pass_evidence_verification(
     paper, identity, db_session, provider_credential, tmp_path
 ) -> None:
-    """The blind reading says the quoted text is not in the script."""
+    """A reading that disagrees with the reply leaves its quotations unverified.
+
+    The reading cannot prove the quotation was invented — both readers looked at
+    the same page and read different characters — so the honest verdict is
+    ``UNVERIFIABLE``: the award is kept exactly as recorded and a person decides.
+    What it must never be is ``PASS``.
+    """
 
     storage = LocalStorage(tmp_path / "store")
     job = _setup(paper, identity, db_session, storage)
     provider = ParallelProvider(
         bodies={
-            "1a": json.dumps(_quoted_zero_item("1a")),
-            "1b": json.dumps(_item("1b")),
-            "2": json.dumps(_item("2")),
+            "1a": json.dumps(_quoted_award_item("1a")),
+            "1b": json.dumps(_quoted_award_item("1b")),
+            "2": json.dumps(_quoted_award_item("2")),
         },
-        transcript="y = 9",
+        # The reading agrees with the recorded answers and contains no quotation
+        # the reply cited: the page is not what the marking pass says it is.
+        transcript="x = 3",
     )
 
     outcome = AetrixPipeline(provider=provider, storage=storage).run(
-        job, db_session, _settings("PARALLEL", transcription=True)
+        job, db_session, _settings("PARALLEL", transcription=True, gate=True)
     )
 
     db_session.expire_all()
@@ -736,18 +782,21 @@ def test_an_invented_quotation_fails_evidence_verification(
         )
     )
     assert verdict is not None
-    assert verdict.status == "FAIL"
+    assert verdict.status == "UNVERIFIABLE"
+    assert verdict.detail["unverifiable_layer"] == "EXISTENCE"
+    assert verdict.detail["layers"][0]["reason"] == "CONTESTED_READING"
     assert verdict.detail["quote_count"] >= 1, "the quoted evidence is preserved"
     assert verdict.detail["pages"], "the pages it was checked against are preserved"
 
     row = _rows(db_session, job)["1a"]
-    assert row.awarded_marks == 0, "the award is evidence, not changed by the check"
+    assert row.awarded_marks == LEAVES["1a"], "the award is evidence, not changed by the check"
     assert row.review_required is True
     assert any(
-        concern.get("code") == "EVIDENCE_NOT_FOUND"
+        concern.get("code") == "EVIDENCE_UNVERIFIED"
         for concern in (row.scheme_concerns or [])
     )
-    # Completion is not verification: the stored state says failed.
+    # Completion is not verification: the stored state says the reading could
+    # not be confirmed, and a paper in that state is not presented.
     assert outcome.state is JobState.REVIEW_REQUIRED
     assert job.verification_status == "VERIFICATION_FAILED"
 
@@ -761,15 +810,15 @@ def test_a_genuine_quotation_is_verified_and_exposed_by_the_api(
     job = _setup(paper, identity, db_session, storage)
     provider = ParallelProvider(
         bodies={
-            "1a": json.dumps(_quoted_zero_item("1a")),
-            "1b": json.dumps(_item("1b")),
-            "2": json.dumps(_item("2")),
+            "1a": json.dumps(_quoted_award_item("1a")),
+            "1b": json.dumps(_quoted_award_item("1b")),
+            "2": json.dumps(_quoted_award_item("2")),
         },
-        transcript="x = 3",
+        transcript="x = 3\n" + "\n".join(QUOTES.values()),
     )
 
     outcome = AetrixPipeline(provider=provider, storage=storage).run(
-        job, db_session, _settings("PARALLEL", transcription=True)
+        job, db_session, _settings("PARALLEL", transcription=True, gate=True)
     )
 
     db_session.expire_all()
@@ -788,28 +837,28 @@ def test_a_genuine_quotation_is_verified_and_exposed_by_the_api(
         str(concern.get("code", "")).startswith("EVIDENCE")
         for concern in (row.scheme_concerns or [])
     )
-    # The paper is not fully verified: 1b and 2 award marks whose citations were
-    # never selected for a reading, and that is reported as missing, not passed.
-    assert outcome.detail["verification"]["status"] == "PARTIALLY_VERIFIED"
-    assert job.verification_status == "PARTIALLY_VERIFIED"
+    # The evidence contract is per award: with the gate on, every awarded
+    # question was read, so the paper is verified rather than sampled.
+    assert outcome.detail["verification"]["status"] == "FULLY_VERIFIED"
+    assert job.verification_status == "FULLY_VERIFIED"
 
     read = ResultsService(db_session).job_results(_principal(identity), job.id)
-    assert read.verification_status == "PARTIALLY_VERIFIED"
+    assert read.verification_status == "FULLY_VERIFIED"
     evidence_rows = [
         item for item in read.verifications if item.kind == "EVIDENCE"
     ]
-    assert len(evidence_rows) == 1
-    assert evidence_rows[0].status == "PASS"
+    assert len(evidence_rows) == 3
+    assert {item.status for item in evidence_rows} == {"PASS"}
     by_question = {question.question_id: question for question in read.questions}
     assert by_question["1a"].verification is not None
-    # A question with no award does not require evidence verification.
-    assert "EVIDENCE" not in by_question["1b"].verification["verified"]
+    # Every award was read, so every award is exposed as verified.
+    assert "EVIDENCE" in by_question["1b"].verification["verified"]
 
 
 def test_coverage_findings_are_reconciled_when_a_resumed_paper_changes(
     paper, identity, db_session, provider_credential, tmp_path
 ) -> None:
-    """A gap found later flags existing rows; a closed gap clears only itself."""
+    """A gap found later withholds the questions it names; closing it frees them."""
 
     storage = LocalStorage(tmp_path / "store")
     job = _setup(paper, identity, db_session, storage)
@@ -819,8 +868,10 @@ def test_coverage_findings_are_reconciled_when_a_resumed_paper_changes(
     pipeline.run(job, db_session, _settings("PARALLEL"))
     first = _rows(db_session, job)
     assert all(not row.review_required for row in first.values())
+    awarded = {question_id: row.awarded_marks for question_id, row in first.items()}
 
-    # A second scanned page arrives that no mapping covers.
+    # A second scanned page arrives that no mapping covers, and the mapping for
+    # question "2" is withdrawn: that answer may continue onto the new page.
     document = db_session.scalar(
         select(Document).where(Document.submission_id == paper.submission.id)
     )
@@ -835,20 +886,45 @@ def test_coverage_findings_are_reconciled_when_a_resumed_paper_changes(
         checksum="extra-page",
     )
     db_session.add(extra)
+    # The document now declares both pages, so the reading order is sound and
+    # the only gap left is the mapping for question "2".
+    document.page_count = 2
+    withdrawn = db_session.scalars(
+        select(PageQuestionMapping).where(
+            PageQuestionMapping.document_id == document.id,
+            PageQuestionMapping.question_id == "2",
+        )
+    ).all()
+    for mapping in withdrawn:
+        db_session.delete(mapping)
     db_session.commit()
 
     pipeline.run(job, db_session, _settings("PARALLEL"))
     flagged = _rows(db_session, job)
-    assert all(row.review_required for row in flagged.values())
-    assert all(
-        any(concern.get("code") == "PAGE_COVERAGE" for concern in row.scheme_concerns or [])
-        for row in flagged.values()
+    # Only the decision whose reading is incomplete is withheld.
+    assert flagged["2"].review_required is True
+    assert any(
+        concern.get("code") == "PAGE_COVERAGE"
+        for concern in flagged["2"].scheme_concerns or []
     )
+    assert {flagged[q].review_required for q in ("1a", "1b")} == {False}
+    assert all(
+        not any(
+            concern.get("code") == "PAGE_COVERAGE"
+            for concern in flagged[q].scheme_concerns or []
+        )
+        for q in ("1a", "1b")
+    )
+    # Accepted decisions keep their awards through the re-execution.
+    assert {q: flagged[q].awarded_marks for q in ("1a", "1b")} == {
+        q: awarded[q] for q in ("1a", "1b")
+    }
     db_session.expire_all()
-    assert job.verification_status == "REVIEW_REQUIRED"
+    assert job.paper_hold is None
 
-    # The page is withdrawn: the concern closes and the review flag goes with it.
+    # The page is withdrawn: the concern closes and the flag goes with it.
     db_session.delete(extra)
+    document.page_count = 1
     db_session.commit()
     pipeline.run(job, db_session, _settings("PARALLEL"))
 
@@ -858,3 +934,4 @@ def test_coverage_findings_are_reconciled_when_a_resumed_paper_changes(
         not any(concern.get("code") == "PAGE_COVERAGE" for concern in row.scheme_concerns or [])
         for row in cleared.values()
     )
+    assert {q: cleared[q].awarded_marks for q in awarded} == awarded

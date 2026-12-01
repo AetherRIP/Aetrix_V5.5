@@ -35,6 +35,15 @@ dev = [
 benchmark = [
     "sympy>=1.13,<2",
 ]
+# Optional local OCR for scanned pages.  Not a default dependency: without it
+# ``ocr.engine_status()`` reports UNAVAILABLE and scanned pages stay unverifiable.
+# Install with `pip install -e ".[ocr]"`; the pinned version is the one the
+# fixture measurements and the real-engine tests were taken with.  The extra
+# pulls onnxruntime and opencv-python (a desktop OpenCV build), so a headless
+# host installs it deliberately.
+ocr = [
+    "rapidocr-onnxruntime==1.4.4",
+]
 
 [project.scripts]
 aetrix-api = "app.main:run"

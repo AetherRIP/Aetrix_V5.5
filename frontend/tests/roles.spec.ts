@@ -1,5 +1,6 @@
 import { expect, test } from './support/fixtures'
 import type { BrowserContext, Page } from '@playwright/test'
+import { waitForHydration } from './support/hydration'
 
 /**
  * The three account types.
@@ -90,6 +91,7 @@ async function open(
   await withRole(page, role)
   const response = await page.goto(path, { waitUntil: 'load' })
   expect(response?.status()).toBe(200)
+  await waitForHydration(page)
   return page
 }
 
@@ -238,6 +240,64 @@ test.describe('platform administrator', () => {
         })
         return
       }
+      if (path.endsWith('/projects')) {
+        // A project row carries the per-model budget the capacity note reads; the
+        // note exists to show the pools separately instead of summing them.
+        const window = { limit: 100, used: 60, remaining: 40, used_share: 0.6, confidence: 'CONFIRMED' }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([
+            {
+              project_id: 'aetrix-prod',
+              keys: 1,
+              healthy: 1,
+              disabled: 0,
+              invalid: 0,
+              cooldown_until: null,
+              estimates: [
+                {
+                  project_id: 'aetrix-prod',
+                  model: 'gemini-3.6-flash',
+                  confidence: 'CONFIRMED',
+                  requests_per_minute: window,
+                  tokens_per_minute: window,
+                  requests_per_day: window,
+                  reset_at: new Date().toISOString(),
+                  observed_at: new Date().toISOString(),
+                  cooldown_until: null,
+                  exhausted: false,
+                },
+              ],
+            },
+          ]),
+        })
+        return
+      }
+      if (path.endsWith('/overview')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            keys_total: 1,
+            keys_by_health: { HEALTHY: 1 },
+            projects: 1,
+            credential_pools: 1,
+            declared_projects: 1,
+            requests_today: 0,
+            input_tokens_today: 0,
+            output_tokens_today: 0,
+            failures_today: 0,
+            error_rate_today: 0,
+            operational_status: 'HEALTHY',
+            observed_at: new Date().toISOString(),
+            day_started_at: new Date().toISOString(),
+            reset_at: new Date().toISOString(),
+            projects_detail: [],
+          }),
+        })
+        return
+      }
       await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
     })
 
@@ -247,6 +307,8 @@ test.describe('platform administrator', () => {
     await page.getByRole('tab', { name: 'API keys' }).click()
     await expect(page.getByText('Disposable test key')).toBeVisible()
     page.on('dialog', (dialog) => void dialog.accept())
+    // The per-key actions sit in the tile's "Pool detail" disclosure.
+    await page.locator('.gem-pool').first().getByText('Pool detail').click()
     await page.getByRole('button', { name: 'Remove' }).click()
     await expect(page.getByRole('status')).toContainText('Removal succeeded.')
   })
@@ -429,17 +491,22 @@ const ROUTE_CONTENT: { role: Role; path: string; card: string; selector?: string
     card: 'System health',
     selector: '.health-head__title',
   },
-  { role: 'platform_operator', path: '/platform/audit', card: 'What is recorded' },
+  {
+    role: 'platform_operator',
+    path: '/platform/audit',
+    card: '',
+    selector: '.app-form[aria-label="Audit log filters"]',
+  },
   { role: 'platform_operator', path: '/platform/integrations', card: 'Gemini usage' },
   { role: 'platform_operator', path: '/platform/gemini', card: 'Gemini fleet' },
   { role: 'platform_operator', path: '/platform/settings', card: 'Platform defaults' },
   { role: 'supervisor', path: '/students', card: 'Classes' },
   { role: 'supervisor', path: '/gradebook', card: 'Marks' },
-  { role: 'supervisor', path: '/analytics', card: 'Question-level performance' },
+  { role: 'supervisor', path: '/analytics', card: 'Cohort intelligence' },
   { role: 'supervisor', path: '/assistants', card: 'What an assistant may do' },
   { role: 'supervisor', path: '/classroom', card: 'Allocated Classroom courses' },
   { role: 'assistant', path: '/assistant', card: 'Review rules' },
-  { role: 'assistant', path: '/assistant/classes', card: 'What is in scope' },
+  { role: 'assistant', path: '/assistant/classes', card: 'Assigned classes' },
   { role: 'assistant', path: '/assistant/work', card: 'A review, once marking exists' },
   { role: 'assistant', path: '/assistant/tasks', card: 'Task list' },
   { role: 'assistant', path: '/assistant/progress', card: 'What these figures would count' },
@@ -636,6 +703,7 @@ test.describe('engine provisioning and role fallback', () => {
 
     const response = await page.goto('/dashboard', { waitUntil: 'load' })
     expect(response?.status()).toBe(200)
+    await waitForHydration(page)
     await expect(page.locator('.app')).toHaveAttribute('data-role', 'supervisor')
     await expect(page.locator('.app-sidebar')).toBeVisible()
   })

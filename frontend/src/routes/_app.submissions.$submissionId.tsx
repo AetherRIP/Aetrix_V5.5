@@ -147,6 +147,9 @@ const VERIFICATION_NAMES: Record<string, string> = {
   EVIDENCE: 'Evidence in script',
   CRITERION: 'Criterion against page',
   DOUBLE_CHECK: 'Second examiner',
+  INDEPENDENT_MATH: 'Independent solution',
+  SCHEME_AUDIT: 'Scheme audit',
+  MARKING_POLICY: 'Marking policy',
 }
 
 function verificationTone(verification: Verification): Tone {
@@ -178,6 +181,13 @@ function verificationTone(verification: Verification): Tone {
   if (kind === 'DOUBLE_CHECK') {
     if (status === 'AGREES') return 'ok'
     if (status === 'DISAGREES') return 'attention'
+    return 'neutral'
+  }
+  if (kind === 'INDEPENDENT_MATH' || kind === 'SCHEME_AUDIT' || kind === 'MARKING_POLICY') {
+    if (status === 'PASS' || status === 'AGREES' || status === 'EQUIVALENT') return 'ok'
+    if (status === 'FAIL' || status === 'DIFFERS' || status === 'UNVERIFIABLE') {
+      return 'attention'
+    }
     return 'neutral'
   }
   return 'neutral'
@@ -295,6 +305,39 @@ function verificationMessage(verification: Verification): string {
       return 'The page-anchored check did not run for this question, so nothing has verified the writing against its criteria. The award is not changed; a person decides.'
     }
     return 'The page could not establish whether the writing satisfies the criteria: it was ambiguous, illegible or incomplete. The award is not changed; a person decides.'
+  }
+  if (verification.kind === 'INDEPENDENT_MATH') {
+    if (status === 'PASS') {
+      return 'The question was solved from its own statement, without reading the scheme answer first. The derivation is stored beside this decision.'
+    }
+    if (status === 'FAIL') {
+      return 'The deterministic solver could not settle this question. Nothing was inferred from that; the award rests on the examination above.'
+    }
+    return 'This question states no problem this build can solve independently, so no independent solution exists. That is unavailable evidence, not agreement.'
+  }
+  if (verification.kind === 'SCHEME_AUDIT') {
+    if (status === 'AGREES') {
+      return 'The independent solution agrees with the answer the approved scheme prints.'
+    }
+    if (status === 'EQUIVALENT') {
+      return 'The independent solution and the scheme answer are mathematically equal but written differently.'
+    }
+    if (status === 'DIFFERS') {
+      return 'The independent solution contradicts the answer the approved scheme prints. The scheme is not treated as authoritative for this question until a person decides; no unrelated question is affected.'
+    }
+    return 'The scheme answer could not be audited mathematically, so no conclusion was drawn from it.'
+  }
+  if (verification.kind === 'MARKING_POLICY') {
+    if (status === 'PASS') {
+      return 'The written answer satisfies every accuracy rule the scheme states for the mark points it was awarded.'
+    }
+    if (status === 'FAIL') {
+      return 'The written answer breaks an accuracy rule the scheme states (units, significant figures, decimal places, tolerance or exact form) on an awarded mark point. The award is not changed here; a person decides.'
+    }
+    if (status === 'UNVERIFIABLE') {
+      return 'An accuracy rule the scheme states could not be checked against the written answer, so a person must confirm it.'
+    }
+    return 'The scheme states no accuracy rule for the awarded mark points, so no policy was applied.'
   }
   if (verification.kind === 'SCHEME_MATHEMATICAL') {
     const student = textField(detail, 'student_expression')
@@ -503,10 +546,20 @@ function QuestionRow({
 
         {!decided ? (
           <p className="rd-row__empty">
-            {state === 'UNMARKED'
-              ? 'This question was not marked, so it has no award. It is not a zero.'
-              : 'The engine has no decided award for this question, so no mark is shown. A person needs to decide it.'}
+            {result.acceptance?.classification === 'TECHNICAL_FAILURE'
+              ? 'The engine could not complete its checks for this question, so no mark is shown. This is not a zero.'
+              : state === 'UNMARKED'
+                ? 'This question was not marked, so it has no award. It is not a zero.'
+                : 'The engine has no decided award for this question, so no mark is shown. A person needs to decide it.'}
           </p>
+        ) : null}
+
+        {!decided && (result.acceptance?.reasons.length ?? 0) > 0 ? (
+          <ul className="rd-row__empty" aria-label="Why this decision is withheld">
+            {result.acceptance?.reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
         ) : null}
 
         {decided &&
@@ -753,10 +806,27 @@ function SubmissionReview() {
   const disagreements = doubleChecks.filter(
     (verification) => verification.status === 'DISAGREES',
   ).length
+  // The engine's own record of the stage, not a guess from its verdict count: an
+  // enabled stage that had no eligible question stores no verdict and is not the
+  // same fact as a stage this deployment never enabled.
+  const doubleCheckLabel =
+    results?.double_check_status === 'DISABLED'
+      ? 'Disabled'
+      : results?.double_check_status === 'UNAVAILABLE'
+        ? 'Unavailable'
+        : results?.double_check_status === 'NOT_REQUIRED'
+          ? 'Not required'
+          : doubleChecks.length > 0
+            ? `${doubleChecks.length} checked \u00b7 ${disagreements} disagree${
+                disagreements === 1 ? '' : 's'
+              }`
+            : results
+              ? 'Not recorded'
+              : '\u2014'
   const canApprove = session.capabilities.includes('approve')
   const canReview = session.capabilities.includes('review')
   const refusedNewerId = results?.refused_newer_job_id ?? null
-  const unresolved = results ? results.totals.review_required : 0
+  const unresolved = results ? results.totals.human_review + results.totals.technical_failure : 0
   const tallyFill =
     results && results.totals.total > 0
       ? Math.min(1, Math.max(0, results.totals.awarded / results.totals.total))
@@ -1058,9 +1128,19 @@ function SubmissionReview() {
                 aria-label="Result summary"
               >
                 <div className="rd-pane__head">
-                  <h2 className="rd-pane__title">Marks so far</h2>
+                  <h2 className="rd-pane__title">Marks accepted so far</h2>
                   <span className="rd-pane__note mono">{results.totals.state}</span>
                 </div>
+
+                {results.paper_hold ? (
+                  <p className="app-message" role="status">
+                    <strong>Whole paper held.</strong>{' '}
+                    {results.paper_hold_reason ?? results.paper_hold}. Accepted
+                    decisions are listed, but nothing on this paper can be
+                    released until its pages are corrected and it is marked
+                    again.
+                  </p>
+                ) : null}
 
                 <div className="rd-tally">
                   <div>
@@ -1072,16 +1152,22 @@ function SubmissionReview() {
                     </p>
                     <p className="rd-tally__caption">
                       {results.totals.complete
-                        ? `Marks awarded on all ${results.totals.scoreable} scoreable question${
+                        ? `Marks accepted on all ${results.totals.scoreable} scoreable question${
                             results.totals.scoreable === 1 ? '' : 's'
                           }.`
-                        : `Marks awarded on the ${results.totals.decided} of ${
+                        : `Marks accepted on the ${results.totals.accepted} of ${
                             results.totals.scoreable
                           } scoreable questions decided so far. This is not the paper's full total.`}
-                      {results.totals.undecided > 0
-                        ? ` ${results.totals.undecided} question${
-                            results.totals.undecided === 1 ? ' is' : 's are'
-                          } still undecided and contribute no mark.`
+                      {results.totals.human_review > 0
+                        ? ` ${results.totals.human_review} decision${
+                            results.totals.human_review === 1 ? '' : 's'
+                          } await review and contribute no mark.`
+                        : ''}
+                      {results.totals.technical_failure > 0
+                        ? ` ${results.totals.technical_failure} could not be checked and are not zero marks.`
+                        : ''}
+                      {results.totals.not_processed > 0
+                        ? ` ${results.totals.not_processed} were not processed.`
                         : ''}
                       {results.totals.approved ? '' : ' Nothing is approved yet.'}
                     </p>
@@ -1104,21 +1190,27 @@ function SubmissionReview() {
                     </dd>
                   </div>
                   <div>
-                    <dt>Undecided</dt>
-                    <dd className="mono">{results.totals.undecided}</dd>
+                    <dt>Accepted</dt>
+                    <dd className="mono">{results.totals.accepted}</dd>
                   </div>
                   <div>
-                    <dt>Needs review</dt>
-                    <dd className="mono">{results.totals.review_required}</dd>
+                    <dt>Awaiting review</dt>
+                    <dd className="mono">{results.totals.human_review}</dd>
+                  </div>
+                  <div>
+                    <dt>Technical failure</dt>
+                    <dd className="mono">{results.totals.technical_failure}</dd>
+                  </div>
+                  <div>
+                    <dt>Marks withheld</dt>
+                    <dd className="mono">
+                      {results.totals.withheld_marks + results.totals.technical_marks}
+                    </dd>
                   </div>
                   <div>
                     <dt>Double check</dt>
                     <dd className="mono">
-                      {doubleChecks.length === 0
-                        ? 'Not run'
-                        : `${doubleChecks.length} checked · ${disagreements} disagree${
-                            disagreements === 1 ? '' : 's'
-                          }`}
+                      {doubleCheckLabel}
                     </dd>
                   </div>
                   <div>
@@ -1154,12 +1246,15 @@ function SubmissionReview() {
                         disabled={
                           approving ||
                           results.totals.approved ||
+                          results.paper_hold !== null ||
                           unresolved > 0 ||
                           results.totals.undecided > 0
                         }
                         onClick={() => void approve()}
                         title={
-                          results.totals.undecided > 0
+                          results.paper_hold !== null
+                            ? 'The whole paper is held; correct its pages and mark it again'
+                            : results.totals.undecided > 0
                             ? 'Every question must have a decided mark before approval'
                             : unresolved > 0
                               ? 'Resolve every question that needs review first'

@@ -26,7 +26,24 @@ router = APIRouter(tags=["system"])
 
 @router.get("/health", response_model=HealthRead)
 def health() -> HealthRead:
-    return HealthRead(status="ok", service=ENGINE_NAME, version=__version__)
+    """Liveness, plus the identity of the artifact that is running.
+
+    The release fields come from ``RELEASE_METADATA.json`` inside the installed
+    release, which the deploy writes from the build it installed.  Reading it is
+    a cached file read, so this endpoint still answers when the database is
+    down: liveness must not depend on a query.  A release with no metadata is
+    reported as null rather than guessed from the repository.
+    """
+
+    return HealthRead(
+        status="ok",
+        service=ENGINE_NAME,
+        version=__version__,
+        commit=release_field("commit"),
+        release=release_field("release"),
+        built_at=release_field("built_at"),
+        migration_head=release_field("migration_head"),
+    )
 
 
 @router.get("/version", response_model=HealthRead)
@@ -65,6 +82,14 @@ def status(
 
 @router.get("/ready", response_model=ReadinessRead)
 def ready(session: Session = Depends(get_db_session)) -> ReadinessRead | JSONResponse:
+    """Readiness: the database answers, and it is at the release's migration.
+
+    The applied migration is read from ``alembic_version``, so it describes the
+    database rather than the artifact.  Readiness is the one place that must
+    touch the database; that is why the migration head is reported here and not
+    on ``/health``.
+    """
+
     try:
         session.execute(text("SELECT 1"))
     except Exception:
@@ -78,4 +103,27 @@ def ready(session: Session = Depends(get_db_session)) -> ReadinessRead | JSONRes
                 }
             },
         )
-    return ReadinessRead(status="ready", database="ok")
+    applied = _applied_migration(session)
+    expected = release_field("migration_head")
+    return ReadinessRead(
+        status="ready",
+        database="ok",
+        migration_head=applied,
+        # Only a release that shipped its own head can say whether the database
+        # matches it.  Without metadata this stays null instead of guessing.
+        migrations_current=(applied == expected) if expected and applied else None,
+    )
+
+
+def _applied_migration(session: Session) -> str | None:
+    """The revision the database is actually on (one indexed row)."""
+
+    try:
+        revision = session.execute(text("SELECT version_num FROM alembic_version")).scalar()
+    except Exception:
+        # A database without an alembic_version table has no applied revision.
+        # The transaction is still usable for this response only, so roll back
+        # to leave the session clean.
+        session.rollback()
+        return None
+    return str(revision) if revision else None

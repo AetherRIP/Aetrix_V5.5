@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 from app.core.config import ModelChainEntry, get_settings
 from app.core.errors import AppError
 from app.core.ids import utcnow
+from app.core.marking_policy import PRODUCTION_MARKING_MODEL
 from app.core.security import SecretBox, fingerprint
 from app.db.models import CorrectionJob, ProviderCredential, ProviderUsage
 from app.db.repositories import JobRepository
@@ -49,9 +51,14 @@ class _Provider:
 
     name = "scripted"
 
-    def __init__(self, script: dict[str, list[object]]) -> None:
+    def __init__(
+        self, script: dict[str, list[object]], *, usage: TokenUsage | None = None
+    ) -> None:
         self.script = {model: list(replies) for model, replies in script.items()}
         self.calls: list[str] = []
+        self.usage = usage or TokenUsage(
+            input_tokens=10, output_tokens=5, cached_tokens=0
+        )
 
     def generate(self, request, api_key):
         self.calls.append(request.model)
@@ -62,7 +69,7 @@ class _Provider:
         return LLMResponse(
             text=str(reply),
             model=request.model,
-            usage=TokenUsage(input_tokens=10, output_tokens=5, cached_tokens=0),
+            usage=self.usage,
             finish_reason="STOP",
             provider_request_id=f"req-{len(self.calls)}",
             latency_ms=3,
@@ -260,6 +267,43 @@ def test_a_priced_model_records_a_known_cost(db_session, identity):
     row = db_session.scalars(select(ProviderUsage)).one()
     assert row.cost_status == "KNOWN"
     assert row.cost_usd is not None and row.cost_usd > 0
+
+
+def test_the_primary_marking_model_records_its_documented_cost(db_session, identity):
+    """The production marking model is priced, so the ledger records its cost.
+
+    ``gemini-4-hydrogen`` is what an unconfigured deployment marks with, and it
+    was the one model on the marking route missing from ``model_rates``: every
+    marking request was therefore recorded as ``COST_UNKNOWN``.  Google's
+    standard tier is $1.50 per million input, $7.50 per million output
+    (thinking included) and $0.075 per million cached input, flat across the
+    model's 1M context, so a marking call must carry that cost.
+    """
+
+    settings = _settings(chain=[PRODUCTION_MARKING_MODEL])
+    assert settings.provider.model_rates[PRODUCTION_MARKING_MODEL] == {
+        "input": 1.50,
+        "output": 7.50,
+        "cached": 0.075,
+    }
+    _credential(db_session, identity, "project-one", [PRODUCTION_MARKING_MODEL])
+    # 1,200 tokens, small enough to fit the model's per-minute token allowance:
+    # 800 billable input at $1.50, 200 cached input at $0.075, 1,000 output at
+    # $7.50 per million, which is $0.008715 exactly.
+    provider = _Provider(
+        {PRODUCTION_MARKING_MODEL: ["{}"]},
+        usage=TokenUsage(input_tokens=1000, output_tokens=1000, cached_tokens=200),
+    )
+    service = _service(db_session, provider, settings)
+
+    service.call(
+        tenant_id=identity.tenant_a.id,
+        purpose="marking",
+        prompt_id="aetrix_v5_5_marking",
+    )
+
+    row = db_session.scalars(select(ProviderUsage)).one()
+    assert row.cost_usd == Decimal("0.008715")
 
 
 def test_a_failed_attempt_is_labelled_rather_than_recorded_as_a_free_call(

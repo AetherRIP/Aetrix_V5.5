@@ -70,7 +70,19 @@ jobs:
           set -euo pipefail
           rid="$(git rev-parse --short HEAD)"
           echo "RID=$rid" >> "$GITHUB_ENV"
-          git archive --format=tar.gz -o "/tmp/release-$rid.tar.gz" HEAD backend
+          # ``git archive`` can only ship committed files, so the release
+          # metadata is written into an extracted copy before the artifact is
+          # made.  Without this the installed tree carries no record of the
+          # commit it was built from and ``GET /version`` has to answer null.
+          work="/tmp/aetrix-release-$rid"
+          rm -rf "$work"
+          mkdir -p "$work"
+          git archive HEAD backend | tar -x -C "$work"
+          python "$work/backend/scripts/write_release_metadata.py" \
+            --out "$work/backend/RELEASE_METADATA.json" \
+            --commit "$(git rev-parse HEAD)" \
+            --release "$rid"
+          tar -czf "/tmp/release-$rid.tar.gz" -C "$work" backend
 
       - name: Configure SSH
         env:
@@ -101,6 +113,20 @@ jobs:
             https://arm-free-1.tail06bb75.ts.net/health | tee /tmp/health.json
           curl -fsS --retry 10 --retry-delay 3 --retry-all-errors \
             https://arm-free-1.tail06bb75.ts.net/ready | tee /tmp/ready.json
+          # A healthy process is not proof of which release is serving: the
+          # running build must name the commit this run deployed.
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors \
+            https://arm-free-1.tail06bb75.ts.net/version | tee /tmp/version.json
+          python - <<'PY'
+          import json, os
+          version = json.load(open("/tmp/version.json"))
+          expected = os.environ.get("GITHUB_SHA") or ""
+          commit = version.get("commit") or ""
+          assert commit.startswith(expected[:9]) or expected.startswith(commit[:9]), (
+              f"serving {commit!r} but deployed {expected!r}"
+          )
+          assert version.get("migration_head"), "release metadata has no migration head"
+          PY
 
       - name: Record release
         if: always()

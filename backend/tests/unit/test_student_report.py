@@ -76,6 +76,7 @@ def _read(
         complete=complete,
         unanswered=0,
         review_required=sum(1 for row in rows if row.review_required),
+        human_review=sum(1 for row in rows if row.review_required),
         approved=approved,
         state="COMPLETED",
     )
@@ -195,18 +196,34 @@ def test_an_undecided_question_is_not_reported_as_a_zero() -> None:
     result = _result(read)
 
     assert result["percentage"] is None
-    assert result["result_json"]["questions"][1]["status"] == "REVIEW"
+    questions = result["result_json"]["questions"]
+    # The decided row keeps its accepted mark; the undecided row has no accepted
+    # mark at all, and its provisional award is carried separately.
+    assert questions[0]["awarded_marks"] == 2
+    assert questions[1]["status"] == "REVIEW"
+    assert questions[1]["awarded_marks"] is None
+    assert questions[1]["provisional_awarded_marks"] == 0
     verification = result["verification_json"]
     assert verification["partial"] is True
     assert verification["coverage"]["marked"] == 1
     assert verification["coverage"]["expected"] == 2
+    assert verification["coverage"]["requires_review"] == 1
+    assert verification["accepted_marks"] == 2
+    assert verification["accepted_possible"] == 2
+    assert verification["withheld_marks"] == 3
     assert verification["unresolved_marks"] == 3
 
     _, text = _pdf_text(result)
-    assert "MARKED ONLY" in text
+    assert "ACCEPTED ONLY" in text
     assert "INCOMPLETE CORRECTION" in text
     assert "DRAFT" in text
-    assert "3 OF 5 MARKS WERE NEVER ASSESSED" in text
+    # The accepted question is 2/2; the withheld one is not printed as a mark,
+    # and its provisional award is named as provisional.
+    assert "2 / 2" in text
+    assert "AWAITING REVIEW" in text
+    assert "PROVISIONAL 0 / 3, NOT ACCEPTED" in text
+    assert "3 MARKS ARE WITHHELD" in text
+    assert "NEVER ASSESSED" not in text
 
 
 def test_a_refused_newer_run_is_named_on_the_report() -> None:

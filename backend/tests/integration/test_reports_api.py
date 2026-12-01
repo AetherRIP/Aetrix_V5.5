@@ -154,9 +154,19 @@ def test_an_incomplete_result_prints_as_a_draft(
 
     text = _text(_report(client, auth_headers(identity.user_a), paper.submission.id))
     assert "INCOMPLETE CORRECTION" in text
-    assert "MARKED ONLY" in text
+    # The headline is the accepted subtotal, not the paper's maximum: the two
+    # accepted questions earned 3 of their 5 assessed marks, and the withheld
+    # question's five marks are stated separately instead of being counted.
+    assert "ACCEPTED ONLY" in text
+    assert "3 / 5" in text
+    assert "5 / 10" not in text
+    assert "5 MARKS ARE WITHHELD WITH THE DECISIONS AWAITING REVIEW" in text
+    assert "WITHHELD: 1 AWAITING REVIEW" in text
+    # The withheld question prints no mark: its provisional award is labelled as
+    # provisional and not accepted, so a reader cannot take it for a result.
+    assert "- / 5" in text
+    assert "PROVISIONAL 0 / 5, NOT ACCEPTED" in text
     assert "DRAFT" in text
-    assert "5 OF 10 MARKS WERE NEVER ASSESSED" in text
 
 
 def test_a_refused_newer_run_is_named_on_a_stored_results_report(

@@ -304,6 +304,70 @@ def _start_extraction(
     return thread
 
 
+def _start_assignment_reconciliation(
+    session_factory: Any, settings: Settings, stop: threading.Event
+) -> threading.Thread:
+    """Run the assignment automation sweep beside the marking workers.
+
+    Scheduled reconciliation belongs to the engine, not to a browser tab: it keeps
+    running when every teacher has closed the page.  The sweep is isolated — its
+    own thread, its own session and a PostgreSQL advisory lock — so a slow
+    reconciliation never delays a marking job, and two worker processes cannot
+    sweep the same assignment at the same time.
+
+    A failure is logged and retried on the next tick.  It is never raised into the
+    worker loop, and one assignment's failure is recorded on that assignment's own
+    policy row rather than stopping the rest of the sweep.
+    """
+
+    from .services.assignment_control import reconcile_due_assignments
+
+    lock_key = 20261130
+    #: The sweep runs often; whether an assignment is *due* is decided per policy
+    #: row from its own interval, so this is only how quickly a due row is noticed.
+    tick_seconds = 60.0
+
+    def loop() -> None:
+        warned = False
+        while not stop.is_set():
+            try:
+                with session_factory() as lock_session:
+                    connection = lock_session.connection()
+                    locked = connection.execute(
+                        text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
+                    ).scalar()
+                    if locked:
+                        try:
+                            with Session(bind=connection) as session:
+                                report = reconcile_due_assignments(session, settings)
+                            if report["checked"]:
+                                log.info(
+                                    "assignment reconciliation finished",
+                                    extra={"extra_fields": report},
+                                )
+                        finally:
+                            connection.execute(
+                                text("SELECT pg_advisory_unlock(:key)"),
+                                {"key": lock_key},
+                            )
+                warned = False
+            except Exception:
+                if not warned:
+                    log.warning(
+                        "assignment reconciliation sweep failed; retrying next tick",
+                        exc_info=True,
+                    )
+                    warned = True
+            if stop.wait(tick_seconds):
+                return
+
+    thread = threading.Thread(
+        target=loop, name="aetrix-assignment-automation", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 def run(settings: Settings | None = None) -> int:
     resolved = settings or get_settings()
     configure_logging("DEBUG" if resolved.debug else "INFO", json_output=True)
@@ -330,6 +394,7 @@ def run(settings: Settings | None = None) -> int:
     quota_sync = _start_google_quota_sync(session_factory, resolved, stop)
     classroom_monitor = _start_classroom_monitoring(session_factory, resolved, stop)
     extraction = _start_extraction(session_factory, resolved, stop)
+    automation = _start_assignment_reconciliation(session_factory, resolved, stop)
 
     runners: list[tuple[int, JobRunner, threading.Thread]] = []
     for index in range(resolved.worker.concurrency):
@@ -437,6 +502,7 @@ def run(settings: Settings | None = None) -> int:
         quota_sync.join(timeout=2.0)
     if classroom_monitor is not None:
         classroom_monitor.join(timeout=2.0)
+    automation.join(timeout=2.0)
     log.info(
         "worker process stopped",
         extra={"extra_fields": {"exit_code": exit_code}},

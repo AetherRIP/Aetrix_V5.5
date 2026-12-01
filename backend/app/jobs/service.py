@@ -77,10 +77,26 @@ class JobService:
         self.schemes = MarkSchemeRepository(session)
         self.audit = AuditService(session)
 
-    def create(self, principal: Principal, payload: CorrectionCreate) -> JobCreation:
+    def create(
+        self,
+        principal: Principal,
+        payload: CorrectionCreate,
+        *,
+        actor_type: str = "USER",
+    ) -> JobCreation:
         assignment = self.assignments.get(principal.tenant_id, payload.assignment_id)
         if assignment is None:
             raise AppError(ErrorCode.NOT_FOUND, "Assignment not found.")
+        # The lifecycle is a real gate, not a label: a draft has not been
+        # published to students, and an archived assignment is history.  Neither
+        # may spend provider requests, whichever path asked for the job.
+        if assignment.status in {"DRAFT", "ARCHIVED"}:
+            raise AppError(
+                ErrorCode.ASSIGNMENT_NOT_READY,
+                f"This assignment is {assignment.status.lower()}, so it does not "
+                "accept correction runs.",
+                details={"assignment_status": assignment.status},
+            )
         submission = self.submissions.get(principal.tenant_id, payload.submission_id)
         if submission is None:
             raise AppError(ErrorCode.NOT_FOUND, "Submission not found.")
@@ -120,6 +136,19 @@ class JobService:
         if existing is not None:
             return self._existing(existing, request_hash)
 
+        # A different key for the same inputs must not start a second, parallel
+        # run: the same script would be marked twice and paid for twice.  The
+        # caller gets the run already in flight instead.
+        in_flight = self.jobs.active_for_inputs(
+            principal.tenant_id,
+            submission_id=submission.id,
+            scheme_version_id=scheme.id,
+            blueprint_version_id=blueprint.id,
+            submission_hash=submission.content_hash,
+        )
+        if in_flight is not None:
+            return JobCreation(job=in_flight, created=False)
+
         # The model is chosen once, here, before any paid request exists.  The
         # scheduler reads the verified registry, credential health, in-flight
         # load and the per-model ledger; it never guesses a quota and never
@@ -157,6 +186,10 @@ class JobService:
             # Recorded on the job itself, so a resumed job keeps the model that
             # started it and the audit trail can explain the choice.
             job.primary_model = model_choice.model_id
+            # The inputs this run was requested with, written once: eligibility for
+            # a re-mark is decided by comparing these, and the engine's own
+            # submission hash describes the ingested documents instead.
+            job.input_content_hash = submission.content_hash
             self.jobs.add_event(
                 job,
                 from_state=None,
@@ -171,15 +204,19 @@ class JobService:
                     "marking_model": model_choice.model_id,
                     "marking_model_reason": model_choice.reason,
                 },
-                actor=f"user:{principal.user_id}",
+                actor=(
+                    "system:assignment-automation"
+                    if actor_type != "USER"
+                    else f"user:{principal.user_id}"
+                ),
             )
             self.audit.record(
                 tenant_id=principal.tenant_id,
                 action="job.created",
                 entity_type="correction_job",
                 entity_id=job.id,
-                actor_type="USER",
-                actor_id=principal.user_id,
+                actor_type=actor_type,
+                actor_id=principal.user_id if actor_type == "USER" else None,
                 detail={
                     "assignment_id": str(assignment.id),
                     "submission_id": str(submission.id),

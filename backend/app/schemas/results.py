@@ -76,15 +76,25 @@ class QuestionResultRead(BaseModel):
     #: The question's derived verification state (required, verified, missing,
     #: contradicted and unverifiable checks), computed from stored verdicts.
     verification: dict[str, Any] | None = None
+    #: This decision's own acceptance outcome: ``ACCEPTED``, ``HUMAN_REVIEW``,
+    #: ``TECHNICAL_FAILURE`` or ``NOT_PROCESSED``, with the reasons and the
+    #: threshold it was judged against.  Computed from this row's stored
+    #: confidence and concerns, so one question's verdict never describes another.
+    acceptance: dict[str, Any] | None = None
 
 
 class ResultTotals(BaseModel):
-    """Totals over decided questions only.
+    """Totals over accepted questions only, and what the rest of the paper is.
 
     ``awarded`` and ``total`` describe the questions the engine actually
-    decided.  An undecided question has no mark, so it contributes to neither
-    side of that fraction; ``undecided`` and ``complete`` say how much of the
-    paper the figures cover.
+    decided and may present.  A withheld question has no accepted mark, so it
+    contributes to neither side of that fraction.  Its provisional award is
+    never added to ``awarded``; the reason it is withheld is counted in
+    ``human_review`` or ``technical_failure``, and the marks it could still earn
+    are stated as ``withheld_marks``.
+
+    ``paper_hold`` is about the submission, not about any answer: when it is set
+    the result may not be released even if every decision was accepted.
     """
 
     awarded: int
@@ -98,6 +108,19 @@ class ResultTotals(BaseModel):
     review_required: int
     approved: bool
     state: str
+    #: The accepted decisions: ``decided`` under the name the report uses.
+    accepted: int = 0
+    #: Decisions withheld for a person to judge, and for the engine to repair.
+    human_review: int = 0
+    technical_failure: int = 0
+    #: Questions with no decision at all, distinct from an accepted zero.
+    not_processed: int = 0
+    #: Maximum marks still available to the withheld decisions.
+    withheld_marks: int = 0
+    technical_marks: int = 0
+    #: A paper-level hold: why the whole result is withheld, if it is.
+    paper_hold: str | None = None
+    paper_hold_reason: str | None = None
 
 
 class JobResultsRead(BaseModel):
@@ -112,8 +135,18 @@ class JobResultsRead(BaseModel):
     #: What produced these marks.  ``AUTOMATED_REFUSED`` means this run was not
     #: presented; a direct job read still says so.
     result_source: str | None = None
+    #: What the independent second marking stage did, in the engine's own words
+    #: (``COMPLETED``, ``DISABLED``, ``NOT_REQUIRED``, ``UNAVAILABLE``).  A
+    #: reader must not infer "the stage was never configured" from the absence of
+    #: verdicts: an enabled stage can have had no eligible question, and the
+    #: difference matters to whoever is repairing the run.
+    double_check_status: str | None = None
     #: A newer run was refused by the result guard and is deliberately not shown.
     refused_newer_job_id: UUID | None = None
+    #: A paper-level hold, repeated here so a reader does not have to find the
+    #: totals to learn the result is withheld as a whole.
+    paper_hold: str | None = None
+    paper_hold_reason: str | None = None
     questions: list[QuestionResultRead]
     verifications: list[VerificationRead]
     reviews: list[ReviewDecisionRead]

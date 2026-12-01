@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from ..audit.service import AuditService
 from ..core.errors import AppError, ErrorCode
-from ..core.ids import content_hash
+from ..core.ids import content_hash, utcnow
 from ..core.security import Principal, ensure_exam_manager, ensure_uploader
 from ..db.models import (
     Assignment,
@@ -476,6 +476,10 @@ class AssignmentService:
             classroom_allocation_id=allocation.id if allocation is not None else None,
             course_id=allocation.course_id if allocation is not None else None,
             class_name=allocation.class_name if allocation is not None else None,
+            status=payload.status,
+            # A published assignment records when it was opened; a draft records
+            # nothing, so publishing it later is what stamps the date.
+            published_at=utcnow() if payload.status == "PUBLISHED" else None,
         )
         self.audit.record(
             tenant_id=principal.tenant_id,

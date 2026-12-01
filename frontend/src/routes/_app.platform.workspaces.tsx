@@ -12,6 +12,7 @@ import { StatePanel, StatusChip } from '../components/app/StatePanel'
 import { StepList } from '../components/app/PageBlocks'
 import { ClassStaff } from '../components/app/ClassStaff'
 import { useAuth } from '../lib/auth/AuthProvider'
+import { useEngineSession } from '../lib/api/session'
 import { can, readRole, ROLE_META } from '../lib/auth/roles'
 import type { ApiResult, RequestOptions } from '../lib/api/client'
 import { announcePlatformOverviewChanged } from '../lib/api/overview'
@@ -118,6 +119,7 @@ type WizardState = { classroom: ClassroomClass | null; workspaceId: string | nul
  */
 function Workspaces() {
   const { session, user } = useAuth()
+  const engineSession = useEngineSession()
   const token = session?.access_token ?? null
   const accountRole = readRole(user)
   const canAllocate = accountRole ? can(accountRole, 'platform.allocations.manage') : true
@@ -498,6 +500,7 @@ function Workspaces() {
                                 workspace={workspace}
                                 token={token}
                                 notify={(tone, message) => setNotice({ tone, message })}
+                                readable={workspace.id === engineSession.tenantId}
                               />
                               {allowAllocation ? (
                                 <div className="ws-classes__actions">

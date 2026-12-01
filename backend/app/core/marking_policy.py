@@ -4,30 +4,32 @@ The architecture this module encodes
 ------------------------------------
 Marking has a bounded, ordered route of five verified models:
 
-**Primary tier** — the models a paper may be *assigned* to::
+**Primary group** — the only models that perform primary examination::
 
     1. gemini-4-hydrogen    (Gemini 4 Hydrogen)
     2. gemini-3.8-flash     (Gemini 3.8 Flash)
     3. gemini-3.6-flash     (Gemini 3.6 Flash)
 
-**Secondary tier** — the last resort of the same route::
+**Secondary group** — the only models that perform secondary examination::
 
     4. gemini-3.5-flash-lite  (Gemini 3.5 Flash Lite)
     5. gemini-3.1-flash-lite  (Gemini 3.1 Flash Lite)
 
-A paper is assigned to one primary before its first paid request, and that
-assignment is recorded on the job.  The route behind the assignment is what the
-provider call path walks when a model *cannot answer*, in the order above, and
-it crosses into the secondary tier only after every primary has failed a
-recoverable provider check.
+The two groups are permanently separate.  A paper is assigned to one primary
+before its first paid request, and that assignment is recorded on the job.  When
+a primary cannot answer a recoverable provider failure, the walk continues among
+the *primaries only*; if the group is exhausted, primary examination fails and
+is recorded as unavailable.  It never moves into the secondary group, and a
+secondary model never performs initial marking, primary retries or a primary
+fallback.  Secondary examination is its own operation, with its own chain.
 
 Two facts that must never be conflated
 --------------------------------------
 * **Assignment** is the model a job was created for.  It is one of the three
   primaries.  ``is_primary_marking_model`` / ``assignment_problem`` answer this.
-* **Route** is the bounded list of models a single marking operation may try in
-  order.  ``is_marking_model`` / ``marking_model_problem`` answer this, and they
-  include the secondaries.
+* **Group** is the permanent role split.  ``model_role_problem`` answers whether
+  a model may perform PRIMARY or SECONDARY examination, and
+  ``route_after`` walks only inside the model's own group.
 
 What a fallback is *not*
 ------------------------
@@ -69,16 +71,27 @@ from .model_registry import (
     marking_model_problem as registry_marking_problem,
 )
 
-#: The primary marking models, highest priority first.  A paper is assigned to
-#: exactly one of them.
+#: The primary examiner models, highest priority first.  A paper is assigned to
+#: exactly one of them, and only these may perform primary examination.
 PRIMARY_MARKING_MODELS: tuple[str, ...] = PRIMARY_ORDER
 
-#: The secondary marking models, highest priority first.  Reached only as the
-#: last resort of the marking route.
+#: The secondary examiner models, highest priority first.  They perform
+#: independent review and checking, and never primary marking.
 SECONDARY_MARKING_MODELS: tuple[str, ...] = SECONDARY_ORDER
 
-#: The complete ordered route: primary tier, then secondary tier.
+#: Every model in the marking architecture, both groups.  The groups are walked
+#: separately; this list is a menu, not one fallback route.
 MARKING_MODELS: tuple[str, ...] = MARKING_ROUTE_ORDER
+
+#: The role names an examination operation declares.
+ROLE_PRIMARY = "PRIMARY"
+ROLE_SECONDARY = "SECONDARY"
+
+#: The ordered models of each role.  This is the only structure a fallback walks.
+MODELS_BY_ROLE: dict[str, tuple[str, ...]] = {
+    ROLE_PRIMARY: PRIMARY_ORDER,
+    ROLE_SECONDARY: SECONDARY_ORDER,
+}
 
 #: The model used when no scheduler choice has been recorded.  It is the highest
 #: priority primary, so an unconfigured deployment starts the route where the
@@ -162,6 +175,41 @@ def marking_group(model: str | None) -> str | None:
     return marking_group_of(normalise_model_id(model))
 
 
+def models_for_role(role: str | None) -> tuple[str, ...]:
+    """The ordered models of one examination role; empty for an unknown role."""
+
+    return MODELS_BY_ROLE.get(str(role or "").strip().upper(), ())
+
+
+def model_role_problem(model: str | None, role: str | None) -> str | None:
+    """Why this model may not perform ``role``'s examination, or ``None``.
+
+    This is the central role policy: it is checked before a request is built and
+    before a configuration is accepted, so a caller cannot smuggle a model into
+    the wrong group by naming it directly.  An unknown role is itself refused.
+    """
+
+    requested = str(role or "").strip().upper()
+    members = MODELS_BY_ROLE.get(requested)
+    candidate = normalise_model_id(model)
+    if members is None:
+        return (
+            f"{requested or 'No'} examination role is unknown. The roles are "
+            f"{ROLE_PRIMARY} and {ROLE_SECONDARY}."
+        )
+    if not candidate:
+        return f"No model is configured for {requested} examination."
+    if candidate not in members:
+        other = ROLE_SECONDARY if requested == ROLE_PRIMARY else ROLE_PRIMARY
+        return (
+            f"{candidate} is not a {requested} examiner model. The two groups are "
+            f"permanently separate and never fall back into each other. "
+            f"{requested} models: {', '.join(members)}. {candidate} belongs to "
+            f"{other} examination only."
+        )
+    return marking_model_problem(candidate)
+
+
 def marking_model_problem(model: str | None) -> str | None:
     """Why this id cannot be used anywhere on the marking route, or ``None``.
 
@@ -222,8 +270,11 @@ def marking_assignment_problem(model: str | None) -> str | None:
 
 __all__ = [
     "MARKING_MODELS",
+    "MODELS_BY_ROLE",
     "PRIMARY_MARKING_MODELS",
     "PRODUCTION_MARKING_MODEL",
+    "ROLE_PRIMARY",
+    "ROLE_SECONDARY",
     "SECONDARY_MARKING_MODELS",
     "UNTRUSTED_MARKING_SUFFIX",
     "assignment_problem",
@@ -236,6 +287,8 @@ __all__ = [
     "marking_assignment_problem",
     "marking_group",
     "marking_model_problem",
+    "model_role_problem",
+    "models_for_role",
     "normalise_model_id",
     "route_after",
 ]

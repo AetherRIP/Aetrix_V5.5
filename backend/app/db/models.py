@@ -283,6 +283,10 @@ class Assignment(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
             "completion_threshold >= 0.0 AND completion_threshold <= 1.0",
             name="completion_threshold_range",
         ),
+        CheckConstraint(
+            "status IN ('DRAFT','PUBLISHED','CLOSED','ARCHIVED')", name="status"
+        ),
+        Index("ix_assignments_scope", "tenant_id", "course_id", "status"),
     )
 
     exam_id: Mapped[uuid.UUID] = mapped_column(
@@ -311,6 +315,75 @@ class Assignment(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
     class_name: Mapped[str | None] = mapped_column(String(300), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Lifecycle, enforced rather than decorative: ``JobService.create`` refuses a
+    #: correction job for a DRAFT or ARCHIVED assignment, so the state is a real
+    #: gate between a stored script and a paid marking run.  Rows written before
+    #: migration 0052 default to PUBLISHED because they were already markable.
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PUBLISHED")
+    instructions: Mapped[str | None] = mapped_column(Text)
+    due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: When the teacher released the assignment's grades.  Correction completion
+    #: and grade publication are separate facts and are stored separately.
+    results_released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AssignmentAutomation(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
+    """The correction policy of one assignment.
+
+    This is the single source of truth for automation.  The worker's scheduled
+    sweep and the teacher's Automation tab read the same row, so a paused
+    assignment cannot keep being swept by a process that believes otherwise.
+
+    ``last_check_*`` describe the most recent reconciliation that actually ran,
+    including one that found nothing to do.  They are written from the outcome of
+    the run, never from what the caller intended.
+    """
+
+    __tablename__ = "assignment_automation"
+    __table_args__ = (
+        UniqueConstraint("assignment_id", name="uq_assignment_automation"),
+        CheckConstraint(
+            "schedule_minutes IN (0, 15, 30, 60, 360, 1440)", name="schedule_choices"
+        ),
+        CheckConstraint(
+            "last_check_outcome IS NULL OR "
+            "last_check_outcome IN ('OK','SKIPPED','FAILED')",
+            name="last_check_outcome",
+        ),
+        CheckConstraint(
+            "remark_policy IN ('NEW_ONLY','CHANGED','ALL_ELIGIBLE')",
+            name="remark_policy",
+        ),
+        Index("ix_assignment_automation_due", "schedule_minutes", "last_check_at"),
+    )
+
+    assignment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False
+    )
+    event_driven: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    schedule_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Which changed inputs may be re-marked without a person asking again.
+    #: ``NEW_ONLY`` never re-marks; ``CHANGED`` re-marks revised files;
+    #: ``ALL_ELIGIBLE`` also re-marks work whose scheme version changed.
+    remark_policy: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="NEW_ONLY"
+    )
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paused_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_check_trigger: Mapped[str | None] = mapped_column(String(20))
+    last_check_outcome: Mapped[str | None] = mapped_column(String(20))
+    last_check_eligible: Mapped[int | None] = mapped_column(Integer)
+    last_check_queued: Mapped[int | None] = mapped_column(Integer)
+    last_check_existing: Mapped[int | None] = mapped_column(Integer)
+    last_check_detail: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
     )
 
 
@@ -548,6 +621,17 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
             "criterion_adjudication_status IN ('NOT_REQUIRED','REQUIRED')",
             name="criterion_adjudication_status",
         ),
+        # Every reason a *paper* may be withheld.  Each code is about the
+        # submission or the document pair, never about one answer:
+        # ``PAGE_COVERAGE`` (a declared page is missing or unreadable),
+        # ``IMAGE_BUDGET`` (no page image of the script could be sent at a
+        # legible size) and ``SCHEME_RECONCILIATION`` (the paper and scheme do
+        # not describe the same examination).
+        CheckConstraint(
+            "paper_hold IS NULL OR paper_hold IN "
+            "('PAGE_COVERAGE','IMAGE_BUDGET','SCHEME_RECONCILIATION')",
+            name="paper_hold",
+        ),
     )
 
     assignment_id: Mapped[uuid.UUID] = mapped_column(
@@ -586,6 +670,10 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
     secondary_model: Mapped[str | None] = mapped_column(String(120))
     result_source: Mapped[str | None] = mapped_column(String(40))
     submission_hash: Mapped[str | None] = mapped_column(String(64))
+    #: The submission content the run was created for, written once.  The engine
+    #: rewrites ``submission_hash`` from the ingested documents, so the control
+    #: centre compares inputs against this column instead.
+    input_content_hash: Mapped[str | None] = mapped_column(String(64))
     scheme_hash: Mapped[str | None] = mapped_column(String(64))
     double_check_status: Mapped[str | None] = mapped_column(String(40))
     disagreement_status: Mapped[str | None] = mapped_column(String(40))
@@ -616,6 +704,12 @@ class CorrectionJob(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
     #: retroactively require it for a paper that predates the stage.  Null on
     #: rows written before the column existed.
     criterion_adjudication_status: Mapped[str | None] = mapped_column(String(20))
+    #: Why the **paper** is withheld, when the reason is about the submission
+    #: rather than about any question.  A held paper may still have accepted
+    #: decisions; the hold means the result as a whole may not be released.  Null
+    #: means no paper-level hold, so readers must not infer one from a job state.
+    paper_hold: Mapped[str | None] = mapped_column(String(40))
+    paper_hold_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class CorrectionOperation(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
@@ -882,7 +976,8 @@ class VerificationResult(UUIDPrimaryKey, TenantScoped, Base):
         UniqueConstraint("job_id", "question_id", "kind", name="uq_verification_identity"),
         CheckConstraint(
             "kind IN ('MATHEMATICAL','INTEGRITY','DOUBLE_CHECK',"
-            "'SCHEME_MATHEMATICAL','TRANSCRIPTION','EVIDENCE','CRITERION')",
+            "'SCHEME_MATHEMATICAL','TRANSCRIPTION','EVIDENCE','CRITERION',"
+            "'INDEPENDENT_MATH','SCHEME_AUDIT','MARKING_POLICY')",
             name="kind",
         ),
         CheckConstraint(
@@ -902,6 +997,118 @@ class VerificationResult(UUIDPrimaryKey, TenantScoped, Base):
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class ReconciliationFindingRecord(UUIDPrimaryKey, TenantScoped, TimestampMixin, Base):
+    """One disagreement between a question paper and its mark scheme.
+
+    A finding belongs to the *documents*, not to a correction job: its identity
+    is (scheme version, blueprint version, subject, code).  Re-marking a paper
+    therefore re-observes the same finding instead of duplicating it, and
+    uploading a replacement scheme writes findings against the new version
+    rather than rewriting the record of the scheme it replaced.
+
+    ``subject`` is the question the finding is about, or the empty string for a
+    finding about the paper as a whole.  It is a separate column because a
+    nullable ``question_id`` cannot take part in a unique constraint in
+    PostgreSQL (two NULLs are not equal), and a paper-level finding that
+    duplicated on every run would be worse than no record at all.
+
+    Resolution is a reviewer's decision, stored with who made it.  A recurrence
+    never clears it silently: the row keeps its resolution and its observation
+    count, so a reviewer can see that a resolved mismatch came back.
+    """
+
+    __tablename__ = "reconciliation_findings"
+    __table_args__ = (
+        #: The finding is unique per *source identity*, not per version pair:
+        #: the same scheme and blueprint against a re-ingested question paper is
+        #: different evidence, and must not inherit a reviewer's dismissal.
+        Index(
+            "uq_reconciliation_source_identity",
+            "scheme_version_id",
+            "blueprint_version_id",
+            "subject",
+            "code",
+            "source_identity",
+            unique=True,
+        ),
+        CheckConstraint(
+            "scope IN ('PAPER','QUESTION','DOCUMENT')", name="scope"
+        ),
+        CheckConstraint(
+            "severity IN ('BLOCKING','WARNING','INFO')", name="severity"
+        ),
+        CheckConstraint(
+            "resolution_status IN "
+            "('OPEN','RESOLVED','ACCEPTED_RISK','SUPERSEDED')",
+            name="resolution_status",
+        ),
+        #: What the reviewer actually decided.  NULL means no decision yet.
+        CheckConstraint(
+            "disposition IS NULL OR disposition IN "
+            "('CONFIRMED_DEFECT','FALSE_POSITIVE','ACCEPTED_EXCEPTION','FIXED_DEFECT')",
+            name="disposition",
+        ),
+        Index("ix_reconciliation_scheme", "tenant_id", "scheme_version_id"),
+        Index("ix_reconciliation_job", "last_job_id"),
+        Index("ix_reconciliation_suppression", "tenant_id", "suppression_key"),
+    )
+
+    scheme_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("mark_scheme_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    blueprint_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("exam_blueprint_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    #: The first run that observed the finding, and the latest one.  Both are
+    #: nullable because the finding outlives every job that looked at it.
+    first_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("correction_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    last_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("correction_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    #: The question this finding is about, or ``""`` for the paper as a whole.
+    subject: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    question_id: Mapped[str | None] = mapped_column(String(40))
+    code: Mapped[str] = mapped_column(String(60), nullable=False)
+    scope: Mapped[str] = mapped_column(String(20), nullable=False, default="PAPER")
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, default="WARNING")
+    blocking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str | None] = mapped_column(Text)
+    pages: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    alignment_confidence: Mapped[float | None] = mapped_column(Float)
+    #: How many runs have observed this finding.  It only ever increases, so a
+    #: resolved finding that keeps recurring is visible as such.
+    observed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    resolution_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="OPEN"
+    )
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(Text)
+    #: The decision itself, distinct from the status vocabulary above.
+    disposition: Mapped[str | None] = mapped_column(String(32))
+    #: The exact source inputs (paper, scheme, blueprint, extractor, finding) as
+    #: a stable hash.  It is the finding's identity: a changed paper creates a
+    #: new row instead of reviving a dismissal that belonged to other evidence.
+    source_identity: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: A hash of the exact source inputs this finding was observed against.  A
+    #: false positive or an accepted exception suppresses only an identical key.
+    suppression_key: Mapped[str | None] = mapped_column(String(64))
+    #: The scheme version a ``FIXED_DEFECT`` refers to; it is never assumed valid.
+    corrected_scheme_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "mark_scheme_versions.id",
+            ondelete="SET NULL",
+            name="fk_reconciliation_corrected_scheme",
+        )
     )
 
 

@@ -38,6 +38,14 @@ function pageMeta(pathname: string): PageMeta {
     // The preview renders its own record heading; a shell h1 would compete with it.
     return { title: '', eyebrow: 'Work · correction preview' }
   }
+  if (pathname.startsWith('/schemes/') && pathname.endsWith('/findings')) {
+    return {
+      title: 'Scheme findings',
+      eyebrow: 'Schemes · reconciliation review',
+      description:
+        'What the engine found when it compared this scheme with the question paper, and the decision recorded for each finding.',
+    }
+  }
 
   // An empty title means the route renders its own `h1`. The dashboards do:
   // their greeting is the page heading, and a second one would compete with it.

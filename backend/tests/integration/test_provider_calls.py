@@ -44,14 +44,28 @@ def test_usage_records_tokens_cost_and_prompt_version(
     )
     assert prompt is not None
     assert prompt.prompt_id == "blueprint_extraction"
-    assert prompt.version == 1
+    # The recorded version is whatever the manifest currently publishes.  Pinning
+    # the numeral here made a prompt release look like a usage-recording defect.
+    expected = PromptRegistry(get_settings().provider.prompt_root).load(
+        "blueprint_extraction"
+    )
+    assert prompt.version == expected.version
 
 
 def test_quota_reservation_blocks_a_second_call(identity, provider_credential, db_session) -> None:
-    model = get_settings().provider.model_primary
+    # The pool is leased for the model the call names, so this test names the
+    # model it declares an allowance for.  Using the deployment's default
+    # marking model would assert about the route instead of the reservation.
+    model = "gemini-3.6-flash"
     settings = single_model_chains(
         get_settings().model_copy(
             update={
+                # The chain is pinned to the primary model, so the pin must name
+                # this model too; otherwise the allowance below belongs to a
+                # model the call never uses and the refusal is about the route.
+                "provider": get_settings().provider.model_copy(
+                    update={"model_primary": model}
+                ),
                 # Aetrix will not spend a request against a model with no stated
                 # daily allowance, so this test states one.  The minute limit of
                 # one is the subject: the first call consumes it and the second

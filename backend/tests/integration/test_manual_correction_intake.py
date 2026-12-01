@@ -144,8 +144,10 @@ def test_a_provider_refusal_keeps_the_first_stage_and_the_next_submit_resumes(
     student = make_pdf(["Question 1: 3x + 2 = 11"])
     files = {"student": student, "scheme": scheme}
 
-    # One attempt plus the policy's single transient retry.
-    client.app.state.provider = ScriptedProvider(fail_criteria=2)
+    # A refusal that outlasts the whole route: every model and every retry the
+    # policy permits is refused, so the intake really has to answer 503.  A
+    # failure the fallback can absorb is a different test (and a success).
+    client.app.state.provider = ScriptedProvider(fail_criteria=99)
     refused = _submit(client, headers, **files)
 
     assert refused.status_code == 503, refused.text

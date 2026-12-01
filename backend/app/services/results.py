@@ -21,10 +21,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..audit.service import AuditService
+from ..core.config import get_settings
 from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.security import Principal, ensure_reviewer
-from ..correction import criterion_adjudication
+from ..correction import acceptance, criterion_adjudication, decision
 from ..correction import verification_status as verification_completeness
 from ..correction.guard import RESULT_SOURCE_REFUSED
 from ..correction.processing import (
@@ -238,12 +239,20 @@ class ResultsService:
             found = paper_verification.question(question_id)
             return found.describe() if found is not None else None
 
+        # One acceptance outcome per decision, computed from that decision's own
+        # stored facts.  The outcome travels with the row, so the report and the
+        # screen read the same classification instead of each re-deriving it.
+        floor = get_settings().marking.min_confidence
+        acceptance_by_question = {
+            str(row.question_id): decision.classify(row, floor=floor) for row in rows
+        }
         questions = [
             QuestionResultRead.model_validate(row).model_copy(
                 update={
                     "criteria": criteria_by_result.get(row.id, []),
                     "evidence": evidence_by_result.get(row.id, []),
                     "verification": verification_for(str(row.question_id)),
+                    "acceptance": acceptance_by_question[str(row.question_id)],
                 }
             )
             for row in rows
@@ -254,10 +263,39 @@ class ResultsService:
         # An undecided question has no award: its stored zero is a placeholder,
         # so it must contribute to neither the numerator nor the denominator.
         in_scope = [row for row in rows if row.status != "EXCLUDED"]
-        decided = [row for row in in_scope if is_scoreable(_processing_state(row))]
+        # ``accepted`` and ``decided`` are the same set on purpose: a mark counts
+        # only when its own decision was accepted.  Deriving both from one
+        # classification is what stops a report from showing marks it withheld.
+        decided = [
+            row
+            for row in in_scope
+            if acceptance_by_question[str(row.question_id)]["classification"]
+            == acceptance.ACCEPTED
+        ]
         awarded = sum(row.awarded_marks for row in decided)
         total = sum(row.max_marks for row in decided)
         undecided = len(in_scope) - len(decided)
+        withheld = [
+            row
+            for row in in_scope
+            if str(row.question_id) in acceptance_by_question
+            and acceptance_by_question[str(row.question_id)]["classification"]
+            == acceptance.HUMAN_REVIEW
+        ]
+        technical = [
+            row
+            for row in in_scope
+            if str(row.question_id) in acceptance_by_question
+            and acceptance_by_question[str(row.question_id)]["classification"]
+            == acceptance.TECHNICAL_FAILURE
+        ]
+        not_processed = [
+            row
+            for row in in_scope
+            if str(row.question_id) in acceptance_by_question
+            and acceptance_by_question[str(row.question_id)]["classification"]
+            == acceptance.NOT_PROCESSED
+        ]
         totals = ResultTotals(
             awarded=awarded,
             total=total,
@@ -274,6 +312,14 @@ class ResultsService:
             review_required=sum(1 for row in rows if row.review_required),
             approved=approval is not None,
             state=job.state,
+            accepted=len(decided),
+            human_review=len(withheld),
+            technical_failure=len(technical),
+            not_processed=len(not_processed),
+            withheld_marks=sum(row.max_marks for row in withheld),
+            technical_marks=sum(row.max_marks for row in technical),
+            paper_hold=getattr(job, "paper_hold", None),
+            paper_hold_reason=getattr(job, "paper_hold_reason", None),
         )
         refused_newer = self.newest_refused_job(job.tenant_id, job.submission_id)
         refused_newer_id = (
@@ -291,7 +337,10 @@ class ResultsService:
             # honest answer, and the stored column cannot drift from the rows.
             verification_status=paper_verification.status,
             result_source=job.result_source,
+            double_check_status=job.double_check_status,
             refused_newer_job_id=refused_newer_id,
+            paper_hold=getattr(job, "paper_hold", None),
+            paper_hold_reason=getattr(job, "paper_hold_reason", None),
             questions=questions,
             verifications=[
                 VerificationRead.model_validate(row) for row in verification_rows
@@ -563,6 +612,19 @@ class ResultsService:
                 ErrorCode.CONFLICT,
                 "Someone else changed this result first. Reload it before approving.",
                 details={"record_version": job.record_version},
+            )
+
+        if job.paper_hold:
+            raise AppError(
+                ErrorCode.CONFLICT,
+                "This result is held as a whole paper, so it cannot be approved. "
+                "The questions themselves may be accepted; the paper is held "
+                "because its own pages could not be trusted. Clear the hold by "
+                "correcting the submission's pages and marking it again.",
+                details={
+                    "paper_hold": job.paper_hold,
+                    "reason": job.paper_hold_reason,
+                },
             )
 
         rows = self.results.list_for_job(principal.tenant_id, job.id)

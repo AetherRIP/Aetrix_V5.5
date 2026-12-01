@@ -50,7 +50,8 @@ from .marking_policy import (
     MARKING_MODELS,
     PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
-    is_marking_model,
+    SECONDARY_MARKING_MODELS,
+    marking_group,
     marking_model_problem,
     normalise_model_id,
 )
@@ -170,18 +171,18 @@ class RoleConfigurationProblem(ValueError):
 
 
 def marking_permission(model: str | None) -> PermissionStatus:
-    """The marking permission, read from the production marking policy.
+    """The marking permission, enforced from the primary/secondary split.
 
-    All five route models are ``ENABLED`` for marking: three primaries that may be
-    assigned a paper and two secondaries that may only answer a recoverable
-    fallback.  Every other id is ``DISABLED``.  The marking policy is the
-    authority, so this cannot widen it, and *assignability* is narrower than this
-    permission — see ``marking_policy.assignment_problem``.
+    ``MARKING`` means *primary examination*: initial marking, criterion
+    evaluation and award generation.  Only the three primary models hold it.
+    A secondary model is ``DISABLED`` for marking even though it is registered
+    and capable, so no chain, saved selection or fallback can make it mark.  It
+    reaches independent review through ``INDEPENDENT_REVIEW`` instead.
     """
 
     return (
         PermissionStatus.ENABLED
-        if is_marking_model(model)
+        if marking_group(model) == "PRIMARY"
         else PermissionStatus.DISABLED
     )
 
@@ -278,9 +279,16 @@ def permission_problem(
     if not candidate:
         return f"No model is configured for {role.value}."
     if role is AICapability.MARKING:
+        if marking_group(candidate) == "SECONDARY":
+            return (
+                f"{candidate} is a secondary examiner model and may never perform "
+                "primary examination; the two groups are permanently separate and "
+                "do not fall back into each other. Primary models: "
+                f"{', '.join(PRIMARY_MARKING_MODELS)}."
+            )
         return marking_model_problem(candidate) or (
-            f"{candidate} cannot mark a paper. The verified marking route is "
-            f"{', '.join(MARKING_MODELS)}."
+            f"{candidate} cannot mark a paper. The primary models are "
+            f"{', '.join(PRIMARY_MARKING_MODELS)}."
         )
     if status is PermissionStatus.RESERVED:
         return (
@@ -393,15 +401,17 @@ def model_permission_report() -> dict[str, Any]:
             for capability in AICapability
         },
         "specialist_roles_implemented": True,
+        "secondary_marking_models": list(SECONDARY_MARKING_MODELS),
         "note": (
-            "Marking is active across the five-model route ("
-            f"{', '.join(MARKING_MODELS)}): a paper is assigned to one primary, "
-            "and a recoverable provider failure walks the rest of the route in "
-            "order, primary tier before secondary tier. A valid reply that the "
-            "engine's own evidence or mathematical checks reject is never "
-            "re-asked of another model. Blind transcription and independent "
-            "evidence review are separate readings; a model that marked a paper "
-            "is not treated as an independent reading of it."
+            "Primary examination is performed only by "
+            f"{', '.join(PRIMARY_MARKING_MODELS)}: a paper is assigned to one of "
+            "them and a recoverable provider failure walks the rest of that group "
+            "in order, then stops. The two groups are permanently separate: "
+            f"({', '.join(SECONDARY_MARKING_MODELS)}) perform independent review "
+            "and checking and are never permitted to mark, never receive a "
+            "primary fallback, and a primary model is never selected for "
+            "secondary examination. A valid reply that the engine's own evidence "
+            "or mathematical checks reject is never re-asked of another model."
         ),
     }
 

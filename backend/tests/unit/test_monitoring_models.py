@@ -16,7 +16,10 @@ from typing import ClassVar
 
 from app.core.config import get_settings
 from app.core.ids import utcnow
-from app.core.marking_policy import PRODUCTION_MARKING_MODEL
+from app.core.marking_policy import (
+    PRODUCTION_MARKING_MODEL,
+    SECONDARY_MARKING_MODELS,
+)
 from app.core.model_permissions import AICapability, PermissionStatus, permission_for
 from app.core.monitoring_models import (
     MONITORED_MODELS,
@@ -75,16 +78,20 @@ def test_the_allowlist_does_not_erase_a_registered_record() -> None:
 
 
 def test_monitoring_membership_grants_no_execution_permission() -> None:
-    """Appearing in the five-model view is not a permission.
+    """Appearing in the fleet view is not a permission.
 
-    All five route models may mark, but that is the permission table's decision,
-    not the monitoring list's; and a model outside the view is refused because
-    the permission table refuses it, not because it is unwatched.
+    The primary group may mark because the permission table says so, not because
+    the monitoring list shows it; a secondary model is monitored and still
+    refused marking; and a model outside the view is refused for the table's
+    reason, not because it is unwatched.
     """
 
     for model in ROUTE:
         assert is_monitored_model(model)
-        assert permission_for(model, AICapability.MARKING) is PermissionStatus.ENABLED
+        if model in SECONDARY_MARKING_MODELS:
+            assert permission_for(model, AICapability.MARKING) is PermissionStatus.DISABLED
+        else:
+            assert permission_for(model, AICapability.MARKING) is PermissionStatus.ENABLED
 
     assert not is_monitored_model("gemini-2.5-flash")
     assert (

@@ -10,6 +10,7 @@ from . import (
     admin_overview,
     admin_providers,
     admin_settings,
+    assignment_control,
     capabilities,
     classroom_allocations,
     classroom_class_assignments,
@@ -22,6 +23,7 @@ from . import (
     identity,
     manual_corrections,
     messaging,
+    reconciliation_findings,
     reports,
     results,
     roster,
@@ -30,6 +32,7 @@ from . import (
 )
 
 router = APIRouter()
+router.include_router(assignment_control.router)
 router.include_router(capabilities.router)
 router.include_router(identity.router)
 router.include_router(admin_contributions.router)
@@ -47,6 +50,7 @@ router.include_router(documents.router)
 router.include_router(exams.router)
 router.include_router(manual_corrections.router)
 router.include_router(messaging.router)
+router.include_router(reconciliation_findings.router)
 router.include_router(reports.router)
 router.include_router(results.router)
 router.include_router(roster.router)

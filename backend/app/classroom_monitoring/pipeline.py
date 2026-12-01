@@ -972,10 +972,18 @@ class SubmissionMonitoringPipeline:
                 "The attachments could not be combined into a single readable document.",
             )
         data, mime, filename = payload
+        # The reuse key is the *student* and the file, never the file alone.
+        # Two candidates can hand in byte-identical work — which is exactly what
+        # the shared-file check exists to flag — and collapsing them onto one
+        # submission row would give the second student the first student's
+        # document, one correction job for two people, and eventually the wrong
+        # marks.  The student reference is what the row was created with, so a
+        # repeated sync of one student's unchanged file still reuses its row.
         submission = self.session.scalar(
             select(Submission).where(
                 Submission.tenant_id == link.tenant_id,
                 Submission.assignment_id == link.assignment_id,
+                Submission.student_ref == link.google_user_id,
                 Submission.content_hash == digest,
             )
         )

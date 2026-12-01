@@ -72,6 +72,14 @@ class SystemStatusRead(BaseModel):
     service: str
     version: str
     environment: str
+    #: Release provenance from the artifact's own ``RELEASE_METADATA.json``.
+    #: Read from a cached file, never from the database: the status screen names
+    #: the running build without making liveness depend on a query.  Null when
+    #: the build shipped no metadata, so nothing is claimed about it.
+    commit: str | None = None
+    release: str | None = None
+    built_at: str | None = None
+    migration_head: str | None = None
     #: The API answered this request.  It is the only subsystem this response
     #: proves by existing.
     api: SubsystemStatus

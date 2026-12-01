@@ -38,11 +38,12 @@ from ..core.errors import AppError, ErrorCode
 from ..core.ids import utcnow
 from ..core.marking_policy import (
     MARKING_MODELS,
+    PRIMARY_MARKING_MODELS,
     PRODUCTION_MARKING_MODEL,
     assignment_problem,
     is_disabled_marking_model,
     marking_group,
-    marking_model_problem,
+    model_role_problem,
     route_after,
 )
 from ..core.model_permissions import (
@@ -853,17 +854,33 @@ class ProviderCallService:
         # role because it shares that chain, but it is a transcription task; the
         # purpose decides the permission and the chain supplies the models.
         capability = capability_for_call(role=role, purpose=purpose)
+        # Rule B at the purpose level: initial marking and primary examination are
+        # primary-group work.  A prompt asset whose manifest role is the review
+        # chain must not be able to perform a marking call, even though the chain
+        # it names would otherwise be walked.
+        if str(purpose or "").strip() == "marking" and model is None and role != "primary":
+            raise AppError(
+                ErrorCode.CONFIGURATION_ERROR,
+                "A marking request requires the primary examiner group; it cannot "
+                "run on the secondary chain. No request was sent.",
+                details={
+                    "role": role,
+                    "purpose": purpose,
+                    "primary_models": list(PRIMARY_MARKING_MODELS),
+                },
+            )
         if model is not None:
             # The marking pipeline names the model the paper was assigned to.  That
-            # model is where the walk starts, not the whole route: the entries
-            # behind it are the declared marking route, in declared order, from
-            # the assignment onward.  A recoverable provider failure therefore
-            # moves to the next model on the route instead of ending the job;
-            # ``app/providers/routing.py`` still decides *which* failures count.
-            problem = marking_model_problem(model)
+            # model is where the walk starts, and the walk is confined to its own
+            # group: a recoverable provider failure moves to the next *primary*,
+            # and primary exhaustion ends the operation.  A secondary model is
+            # refused before any request is built, so no caller can start primary
+            # examination on one by naming it directly.
+            problem = model_role_problem(model, "PRIMARY")
             if problem is not None:
                 raise AppError(ErrorCode.CONFIGURATION_ERROR, problem)
             start = ModelChainEntry(model=model)
+            group = marking_group(model)
             configured = {
                 entry.model: entry
                 for entry in (self.settings.provider.model_chains.get("primary") or [])
@@ -874,8 +891,24 @@ class ProviderCallService:
                 entry = configured.get(candidate)
                 if entry is None:
                     # Disabled in this deployment.  It is skipped, not deleted, so
-                    # re-enabling it restores its place in the route.
+                    # re-enabling it restores its place in the chain.
                     continue
+                # Rule C, enforced at the request boundary as well as in
+                # configuration: a fallback may not leave the model's own group.
+                if marking_group(entry.model) != group:
+                    raise AppError(
+                        ErrorCode.CONFIGURATION_ERROR,
+                        f"The {group} chain would fall back to {entry.model}, which "
+                        "belongs to the other examination group. The groups are "
+                        "permanently separate; nothing was marked.",
+                        details={
+                            "model": model,
+                            "group": group,
+                            "candidate": entry.model,
+                            "candidate_group": marking_group(entry.model),
+                            "primary_models": list(PRIMARY_MARKING_MODELS),
+                        },
+                    )
                 chain.append(entry)
             role = "primary"
             capability = AICapability.MARKING

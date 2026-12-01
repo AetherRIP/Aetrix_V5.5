@@ -9,7 +9,10 @@ from __future__ import annotations
 import io
 
 import pymupdf
+from app.documents.extraction_runner import ExtractionJobRunner
+from app.prompts.registry import PromptRegistry
 from app.providers.base import LLMRequest, LLMResponse, TokenUsage
+from app.storage import build_storage
 from PIL import Image, ImageDraw
 
 
@@ -95,3 +98,26 @@ def single_model_chains(settings):
     return settings.model_copy(
         update={"provider": provider.model_copy(update={"model_chains": chains})}
     )
+
+
+def run_extraction_job(session_factory, settings, provider, *, worker_id="test-worker"):
+    """Claim and run one extraction job, exactly as the worker process does.
+
+    A start request returns ``202`` and a queued job; that promise is kept by a
+    worker, not by the request.  Driving the real runner is what lets a test
+    assert the persisted job, its batches and the merged result instead of one
+    response body, and it is the only path the API uses now.
+
+    Returns the runner's report: the job id it processed, or ``None`` when the
+    queue held nothing claimable.
+    """
+
+    runner = ExtractionJobRunner(
+        session_factory=session_factory,
+        settings=settings,
+        storage=build_storage(settings),
+        registry=PromptRegistry(settings.provider.prompt_root),
+        provider=provider,
+        worker_id=worker_id,
+    )
+    return runner.run_once()
