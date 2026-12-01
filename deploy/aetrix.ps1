@@ -185,8 +185,10 @@ function Deploy-Release {
 #!/usr/bin/env bash
 set -uo pipefail
 RID=$releaseId
-export AETRIX_RELEASE_COMMIT=$commit
-sudo -n /opt/aetrix/deploy/aetrix-deploy.sh deploy "`$RID" /tmp/aetrix-bootstrap/release.tar.gz || exit 1
+# sudo drops the caller's environment, so exporting the commit here never
+# reached the deploy script and every clean release recorded commit=unknown.
+# Passing it through ``sudo -n env`` is what actually carries it.
+sudo -n env AETRIX_RELEASE_COMMIT=$commit /opt/aetrix/deploy/aetrix-deploy.sh deploy "`$RID" /tmp/aetrix-bootstrap/release.tar.gz || exit 1
 sudo -n systemctl enable aetrix-api >/dev/null 2>&1 || true
 "@
     [System.IO.File]::WriteAllText($remote, ($remoteScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
