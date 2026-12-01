@@ -157,10 +157,10 @@ and the committed tree stops at 0054. Deploying this release turns
 
 | Item | Value |
 |---|---|
-| Releases deployed | `8f1dda7`, then `66bec7b` (atomic symlink swap) |
+| Releases deployed | `8f1dda7`, then `66bec7b` (the metadata fix), then `92956de` (documentation only; same code as `66bec7b`) — each an atomic symlink swap |
 | Release gate | `PASS` — health 200/200, contract `/status` matches, nginx config matches the repository and reloaded |
 | Worker | `active`, marking loop polling |
-| `/status` | `version 0.1.0`, `commit 66bec7b64efaf8f9084b28c72d37ab2fc754fd0f`, `release 66bec7b`, `migration_head 0058_finding_source_identity`, built_at `2026-12-01T14:36:43Z` |
+| `/status` | `version 0.1.0`, `commit 92956deaf1b26b6b24019a483a80283ee6ec4bb3` (= HEAD at activation), `release 92956de`, `migration_head 0058_finding_source_identity` |
 | `/ready` | `{"status":"ready","database":"ok","migration_head":"0058_finding_source_identity","migrations_current":true}` — the Mission 9 blocker is cleared with **no database write** |
 | Migrations | none run; schema was already at 0058 |
 
@@ -238,7 +238,9 @@ reviewer denied exception grant, assistant denied grade release).
 
 `RELEASED_WITH_DOCUMENTED_LIMITATIONS`
 
-Both production targets run commit `66bec7b`, the release gate passed on the VM,
+Both production targets run the code from commit `66bec7b` (the VM names
+`92956de`, the documentation commit deployed on top of it), the release gate
+passed on the VM,
 the new API surface answers with real data, the new screens render, tenant and
 origin boundaries hold, and the release is reproducible byte-for-byte from the
 committed tree. The limitations above are the ones the product already states
